@@ -265,13 +265,6 @@ def main(
                 input_fn=input_fn,
             )
             leftovers = _parse_csv_items(raw_leftovers)
-        if not args.dry_run:
-            mode = _prompt_text(
-                "Destination (markdown / telegram)",
-                "markdown",
-                input_fn=input_fn,
-            ).lower()
-            use_dry_run = mode != "telegram"
 
     constraints = MealConstraints(
         recipe_count=recipe_count,
