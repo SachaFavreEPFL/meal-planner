@@ -1,0 +1,171 @@
+"""Tests unitaires pour `meal_planner.storage`."""
+
+from datetime import UTC, datetime
+from pathlib import Path
+
+import pytest
+
+from meal_planner.contracts import (
+    Ingredient,
+    MealConstraints,
+    Recipe,
+    RecipeBatch,
+    UserPreferences,
+)
+from meal_planner.storage import (
+    DEFAULT_HISTORY_PATH,
+    DEFAULT_PREFERENCES_PATH,
+    JsonHistoryStore,
+    JsonPreferencesStore,
+)
+
+
+def _make_recipe(title: str) -> Recipe:
+    return Recipe(
+        title=title,
+        prep_minutes=20,
+        servings=2,
+        ingredients=[
+            Ingredient(
+                name="lentilles corail",
+                quantity=200,
+                unit="g",
+                aisle="epicerie_salee",
+            )
+        ],
+        steps=["Cuire les lentilles."],
+    )
+
+
+def _make_batch(generated_at: datetime, titles: list[str]) -> RecipeBatch:
+    return RecipeBatch(
+        generated_at=generated_at,
+        constraints=MealConstraints(
+            recipe_count=len(titles),
+            servings=2,
+            max_prep_minutes=30,
+            month=11,
+        ),
+        recipes=[_make_recipe(title) for title in titles],
+    )
+
+
+def test_default_paths() -> None:
+    assert JsonPreferencesStore().path == DEFAULT_PREFERENCES_PATH
+    assert JsonHistoryStore().path == DEFAULT_HISTORY_PATH
+
+
+def test_preferences_load_missing_returns_default(tmp_path: Path) -> None:
+    store = JsonPreferencesStore(tmp_path / "missing" / "preferences.json")
+    prefs = store.load()
+    assert prefs == UserPreferences()
+
+
+def test_preferences_save_and_load_roundtrip(tmp_path: Path) -> None:
+    target = tmp_path / "nested" / "preferences.json"
+    store = JsonPreferencesStore(str(target))
+    prefs = UserPreferences(
+        default_servings=4,
+        default_max_prep_minutes=45,
+        dietary_notes=["sans arachides"],
+        banned_ingredients=["coriandre"],
+        banned_dishes=["endives au gratin"],
+        favorite_dishes=["dahl de lentilles"],
+        aisle_order=["fruits_legumes", "frais", "autre"],
+    )
+
+    store.save(prefs)
+    loaded = store.load()
+
+    assert loaded == prefs
+    assert list(target.parent.iterdir()) == [target]
+
+
+def test_preferences_atomic_write_cleans_temp_file_on_error(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    target = tmp_path / "preferences.json"
+    store = JsonPreferencesStore(target)
+    initial = UserPreferences(default_servings=2)
+    store.save(initial)
+
+    def _fail_replace(src: Path | str, dst: Path | str) -> None:
+        raise OSError("simulated replace failure")
+
+    monkeypatch.setattr("meal_planner.storage.os.replace", _fail_replace)
+
+    with pytest.raises(OSError, match="simulated replace failure"):
+        store.save(UserPreferences(default_servings=6))
+
+    assert store.load() == initial
+    assert list(tmp_path.iterdir()) == [target]
+
+
+def test_history_load_missing_returns_empty(tmp_path: Path) -> None:
+    store = JsonHistoryStore(tmp_path / "history.json")
+    history = store.load()
+    assert history.entries == []
+    assert store.recent_titles() == []
+
+
+def test_history_append_batch_and_recent_titles_order_and_dedup(tmp_path: Path) -> None:
+    target = tmp_path / "data" / "history.json"
+    store = JsonHistoryStore(target)
+
+    older = _make_batch(
+        datetime(2026, 10, 1, 12, 0, tzinfo=UTC),
+        ["Dahl de lentilles", "Quiche aux poireaux"],
+    )
+    newer = _make_batch(
+        datetime(2026, 10, 15, 12, 0, tzinfo=UTC),
+        ["Chili sin carne", "Dahl de lentilles", "Risotto aux champignons"],
+    )
+    middle = _make_batch(
+        datetime(2026, 10, 8, 12, 0, tzinfo=UTC),
+        ["Shakshuka", "Quiche aux poireaux"],
+    )
+
+    # Insertion volontairement hors ordre chronologique pour vérifier le tri par date.
+    store.append_batch(older)
+    store.append_batch(newer)
+    store.append_batch(middle)
+
+    history = store.load()
+    assert len(history.entries) == 3
+    assert list(target.parent.iterdir()) == [target]
+
+    assert store.recent_titles(limit=15) == [
+        "chili sin carne",
+        "dahl de lentilles",
+        "risotto aux champignons",
+        "shakshuka",
+        "quiche aux poireaux",
+    ]
+    assert store.recent_titles(limit=2) == [
+        "chili sin carne",
+        "dahl de lentilles",
+    ]
+    assert store.recent_titles(limit=0) == []
+
+
+def test_history_atomic_write_cleans_temp_file_on_error(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    target = tmp_path / "history.json"
+    store = JsonHistoryStore(target)
+    batch1 = _make_batch(datetime(2026, 11, 1, 10, 0, tzinfo=UTC), ["Soupe de potimarron"])
+    store.append_batch(batch1)
+
+    def _fail_replace(src: Path | str, dst: Path | str) -> None:
+        raise OSError("disk full")
+
+    monkeypatch.setattr("meal_planner.storage.os.replace", _fail_replace)
+
+    batch2 = _make_batch(datetime(2026, 11, 8, 10, 0, tzinfo=UTC), ["Gratin dauphinois"])
+    with pytest.raises(OSError, match="disk full"):
+        store.append_batch(batch2)
+
+    assert store.recent_titles() == ["soupe de potimarron"]
+    assert list(tmp_path.iterdir()) == [target]
