@@ -44,12 +44,13 @@ def _veg_recipe(
     title: str = "Curry de lentilles corail et poireaux",
     *,
     ingredient_name: str = "lentilles corail",
+    prep_minutes: int = 25,
     source_url: str | None = None,
     tags: list[str] | None = None,
 ) -> dict[str, Any]:
     return {
         "title": title,
-        "prep_minutes": 25,
+        "prep_minutes": prep_minutes,
         "servings": 2,
         "ingredients": [
             {
@@ -144,7 +145,8 @@ def test_generate_sends_expected_payload_and_extracts_grounding_url(
     assert "Risotto aux champignons" in prompt
     assert "courge" in prompt
     assert "pois chiches" in prompt
-    assert "protéines végétales" in prompt
+    assert "STRICTEMENT végétarien" in prompt
+    assert "sources de protéines" in prompt
 
 
 def test_vegetarian_guardrail_rejects_and_retries_until_valid() -> None:
@@ -251,3 +253,165 @@ def test_gemini_timeout_env_var_and_validation(monkeypatch: pytest.MonkeyPatch) 
     monkeypatch.setenv("GEMINI_TIMEOUT", "not-a-number")
     with pytest.raises(PlannerError, match="GEMINI_TIMEOUT"):
         GeminiRecipePlanner(api_key="test-key")
+
+
+def test_preferences_vegetarian_and_profile_markdown_are_injected_and_enforced() -> None:
+    constraints = MealConstraints(recipe_count=1, month=5, vegetarian=False)
+    preferences = UserPreferences(
+        vegetarian=True,
+        profile_markdown="Matériel : poêle et four uniquement.\nSources : Marmiton.",
+    )
+    bad_resp = _gemini_response([_veg_recipe("Riz au poulet", ingredient_name="poulet")])
+    good_resp = _gemini_response([_veg_recipe("Poêlée de pois chiches")])
+
+    with patch("urllib.request.urlopen", side_effect=[bad_resp, good_resp]) as mock_urlopen:
+        planner = GeminiRecipePlanner(api_key="test-key", max_retries=2)
+        batch = planner.generate(constraints, preferences)
+
+    assert mock_urlopen.call_count == 2
+    sent_payload = json.loads(mock_urlopen.call_args_list[0].args[0].data.decode("utf-8"))
+    sent_prompt = sent_payload["contents"][0]["parts"][0]["text"]
+    assert "Régime STRICTEMENT végétarien" in sent_prompt
+    assert "Profil culinaire de l'utilisateur :" in sent_prompt
+    assert "Matériel : poêle et four uniquement." in sent_prompt
+    assert batch.recipes[0].title == "Poêlée de pois chiches"
+
+
+def _extract_prompt(mock_urlopen: MagicMock, call_index: int) -> str:
+    req = mock_urlopen.call_args_list[call_index].args[0]
+    payload = json.loads(req.data.decode("utf-8"))
+    return str(payload["contents"][0]["parts"][0]["text"])
+
+
+def test_banned_ingredients_triggers_retry_with_feedback_then_succeeds() -> None:
+    constraints = MealConstraints(recipe_count=1, month=11)
+    preferences = UserPreferences(banned_ingredients=["coriandre"])
+
+    bad_resp = _gemini_response(
+        [_veg_recipe("Curry parfumé", ingredient_name="coriandre fraîche")]
+    )
+    good_resp = _gemini_response(
+        [_veg_recipe("Curry doux aux lentilles", ingredient_name="lentilles corail")]
+    )
+
+    with patch("urllib.request.urlopen", side_effect=[bad_resp, good_resp]) as mock_urlopen:
+        planner = GeminiRecipePlanner(api_key="test-key", max_retries=2)
+        batch = planner.generate(constraints, preferences)
+
+    assert mock_urlopen.call_count == 2
+    retry_prompt = _extract_prompt(mock_urlopen, 1)
+    assert "Correction impérative suite au rejet précédent" in retry_prompt
+    assert "Ingrédients bannis détectés" in retry_prompt
+    assert "coriandre" in retry_prompt
+    assert batch.recipes[0].title == "Curry doux aux lentilles"
+
+
+def test_banned_ingredients_raises_planner_error_after_max_retries() -> None:
+    constraints = MealConstraints(recipe_count=1, month=11)
+    preferences = UserPreferences(banned_ingredients=["coriandre"])
+
+    bad_responses = [
+        _gemini_response([_veg_recipe("Recette 1", ingredient_name="coriandre")]),
+        _gemini_response([_veg_recipe("Recette 2", ingredient_name="coriandre moulue")]),
+        _gemini_response([_veg_recipe("Recette 3", ingredient_name="feuilles de coriandre")]),
+    ]
+
+    with patch("urllib.request.urlopen", side_effect=bad_responses) as mock_urlopen:
+        planner = GeminiRecipePlanner(api_key="test-key", max_retries=2)
+        with pytest.raises(PlannerError, match="Ingrédients bannis détectés"):
+            planner.generate(constraints, preferences)
+
+    assert mock_urlopen.call_count == 3
+
+
+def test_banned_dishes_in_title_and_tags_triggers_retry_and_exhaustion() -> None:
+    constraints = MealConstraints(recipe_count=1, month=11)
+    preferences = UserPreferences(banned_dishes=["choucroute", "gratin dauphinois"])
+
+    bad_title_resp = _gemini_response([_veg_recipe("Choucroute végétarienne")])
+    bad_tag_resp = _gemini_response(
+        [_veg_recipe("Pommes de terre au four", tags=["hiver", "gratin dauphinois"])]
+    )
+    good_resp = _gemini_response([_veg_recipe("Velouté de courge")])
+
+    with patch(
+        "urllib.request.urlopen",
+        side_effect=[bad_title_resp, bad_tag_resp, good_resp],
+    ) as mock_urlopen:
+        planner = GeminiRecipePlanner(api_key="test-key", max_retries=2)
+        batch = planner.generate(constraints, preferences)
+
+    assert mock_urlopen.call_count == 3
+    assert "Plats bannis détectés" in _extract_prompt(mock_urlopen, 1)
+    assert "choucroute" in _extract_prompt(mock_urlopen, 1).lower()
+    assert "Plats bannis détectés" in _extract_prompt(mock_urlopen, 2)
+    assert "gratin dauphinois" in _extract_prompt(mock_urlopen, 2).lower()
+    assert batch.recipes[0].title == "Velouté de courge"
+
+    exhausted_responses = [
+        _gemini_response([_veg_recipe("Choucroute alsacienne")]),
+        _gemini_response([_veg_recipe("Plat chaud", tags=["choucroute"])]),
+    ]
+    with patch("urllib.request.urlopen", side_effect=exhausted_responses) as mock_urlopen:
+        planner = GeminiRecipePlanner(api_key="test-key", max_retries=1)
+        with pytest.raises(PlannerError, match="Plats bannis détectés"):
+            planner.generate(constraints, preferences)
+    assert mock_urlopen.call_count == 2
+
+
+def test_max_prep_minutes_violation_triggers_retry_and_exhaustion() -> None:
+    constraints = MealConstraints(recipe_count=1, month=11, max_prep_minutes=30)
+    preferences = UserPreferences()
+
+    slow_resp = _gemini_response([_veg_recipe("Ragoût long", prep_minutes=45)])
+    fast_resp = _gemini_response([_veg_recipe("Poêlée express", prep_minutes=20)])
+
+    with patch("urllib.request.urlopen", side_effect=[slow_resp, fast_resp]) as mock_urlopen:
+        planner = GeminiRecipePlanner(api_key="test-key", max_retries=2)
+        batch = planner.generate(constraints, preferences)
+
+    assert mock_urlopen.call_count == 2
+    retry_prompt = _extract_prompt(mock_urlopen, 1)
+    assert "Temps de préparation dépassé" in retry_prompt
+    assert "45 min > max 30 min" in retry_prompt
+    assert batch.recipes[0].title == "Poêlée express"
+
+    always_slow = [
+        _gemini_response([_veg_recipe("Plat 1", prep_minutes=40)]),
+        _gemini_response([_veg_recipe("Plat 2", prep_minutes=50)]),
+    ]
+    with patch("urllib.request.urlopen", side_effect=always_slow) as mock_urlopen:
+        planner = GeminiRecipePlanner(api_key="test-key", max_retries=1)
+        with pytest.raises(PlannerError, match="Temps de préparation dépassé"):
+            planner.generate(constraints, preferences)
+    assert mock_urlopen.call_count == 2
+
+
+def test_recipe_count_mismatch_triggers_retry_and_exhaustion() -> None:
+    constraints = MealConstraints(recipe_count=2, month=11)
+    preferences = UserPreferences()
+
+    too_few_resp = _gemini_response([_veg_recipe("Recette unique")])
+    good_resp = _gemini_response([_veg_recipe("Recette 1"), _veg_recipe("Recette 2")])
+
+    with patch("urllib.request.urlopen", side_effect=[too_few_resp, good_resp]) as mock_urlopen:
+        planner = GeminiRecipePlanner(api_key="test-key", max_retries=2)
+        batch = planner.generate(constraints, preferences)
+
+    assert mock_urlopen.call_count == 2
+    retry_prompt = _extract_prompt(mock_urlopen, 1)
+    assert "Nombre de recettes incorrect" in retry_prompt
+    assert "1 reçue(s), 2 attendue(s)" in retry_prompt
+    assert len(batch.recipes) == 2
+
+    always_wrong_count = [
+        _gemini_response(
+            [_veg_recipe("R1"), _veg_recipe("R2"), _veg_recipe("R3")]
+        ),
+        _gemini_response([_veg_recipe("R1")]),
+    ]
+    with patch("urllib.request.urlopen", side_effect=always_wrong_count) as mock_urlopen:
+        planner = GeminiRecipePlanner(api_key="test-key", max_retries=1)
+        with pytest.raises(PlannerError, match="Nombre de recettes incorrect"):
+            planner.generate(constraints, preferences)
+    assert mock_urlopen.call_count == 2

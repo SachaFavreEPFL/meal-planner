@@ -138,7 +138,7 @@ class MealConstraints(BaseModel):
     month: int = Field(ge=1, le=12)
     region: str = "France métropolitaine"
     leftovers: list[str] = Field(default_factory=list)
-    vegetarian: bool = True
+    vegetarian: bool = False
 
     @field_validator("region", mode="before")
     @classmethod
@@ -158,11 +158,28 @@ class UserPreferences(BaseModel):
 
     default_servings: int = Field(default=2, ge=1, le=20)
     default_max_prep_minutes: int = Field(default=30, ge=5, le=240)
+    region: str = "France métropolitaine"
+    vegetarian: bool = False
     dietary_notes: list[str] = Field(default_factory=list)
     banned_ingredients: list[str] = Field(default_factory=list)
     banned_dishes: list[str] = Field(default_factory=list)
     favorite_dishes: list[str] = Field(default_factory=list)
     aisle_order: list[Aisle] = Field(default_factory=lambda: list(DEFAULT_AISLE_ORDER))
+    profile_markdown: str = Field(default="", exclude=True)
+
+    @field_validator("region", mode="before")
+    @classmethod
+    def _validate_region(cls, value: Any) -> str:
+        return _require_non_empty_str(value)
+
+    @field_validator("profile_markdown", mode="before")
+    @classmethod
+    def _validate_profile_markdown(cls, value: Any) -> str:
+        if value is None:
+            return ""
+        if not isinstance(value, str):
+            raise ValueError("profile_markdown doit être une chaîne de caractères.")
+        return value.strip()
 
     @field_validator(
         "dietary_notes",

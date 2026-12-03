@@ -10,10 +10,13 @@ import pytest
 from meal_planner.contracts import (
     Ingredient,
     MealConstraints,
+    NutritionSummary,
     Recipe,
     RecipeBatch,
+    ShoppingList,
     UserPreferences,
 )
+from meal_planner.notifier import NotificationError
 from meal_planner.storage import JsonHistoryStore, JsonPreferencesStore
 from scripts import run as cli_run
 
@@ -139,3 +142,67 @@ def test_main_updates_preferences_with_ban_and_like(
     saved_prefs = prefs_store.load()
     assert "coriandre" in saved_prefs.banned_ingredients
     assert "gratin" in saved_prefs.favorite_dishes
+
+
+class _FailingNotifier:
+    """Notifieur factice qui lève NotificationError lors de l'envoi."""
+
+    def send_recipes(self, batch: RecipeBatch) -> None:
+        raise NotificationError("Erreur réseau Telegram: timeout")
+
+    def send_shopping_list(self, shopping_list: ShoppingList) -> None:
+        raise AssertionError("Ne doit pas être appelé après un échec de send_recipes")
+
+    def send_nutrition_summary(self, summary: NutritionSummary) -> None:
+        return None
+
+
+def test_main_handles_notification_error_without_persisting_history(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.setenv("GEMINI_API_KEY", "already-set")
+    env_path = tmp_path / ".env"
+    prefs_store = JsonPreferencesStore(tmp_path / "preferences.json")
+    history_store = JsonHistoryStore(tmp_path / "history.json")
+    fake_planner = _FakePlanner()
+
+    exit_code = cli_run.main(
+        ["--non-interactive"],
+        env_path=env_path,
+        prefs_store=prefs_store,
+        history_store=history_store,
+        planner=fake_planner,  # type: ignore[arg-type]
+        notifier=_FailingNotifier(),
+    )
+
+    assert exit_code == 1
+    assert "Erreur réseau Telegram: timeout" in capsys.readouterr().err
+    assert history_store.recent_titles() == []
+
+
+def test_main_missing_telegram_credentials_does_not_persist_history(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.setenv("GEMINI_API_KEY", "already-set")
+    monkeypatch.delenv("TELEGRAM_BOT_TOKEN", raising=False)
+    monkeypatch.delenv("TELEGRAM_CHAT_ID", raising=False)
+    env_path = tmp_path / ".env"
+    prefs_store = JsonPreferencesStore(tmp_path / "preferences.json")
+    history_store = JsonHistoryStore(tmp_path / "history.json")
+    fake_planner = _FakePlanner()
+
+    exit_code = cli_run.main(
+        ["--non-interactive"],
+        env_path=env_path,
+        prefs_store=prefs_store,
+        history_store=history_store,
+        planner=fake_planner,  # type: ignore[arg-type]
+    )
+
+    assert exit_code == 1
+    assert "TELEGRAM_BOT_TOKEN" in capsys.readouterr().err
+    assert history_store.recent_titles() == []

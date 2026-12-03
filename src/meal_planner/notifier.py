@@ -5,6 +5,7 @@ from __future__ import annotations
 import html
 import json
 import os
+import re
 import sys
 import urllib.error
 import urllib.request
@@ -24,6 +25,11 @@ from meal_planner.contracts import (
 
 TELEGRAM_MAX_MESSAGE_LENGTH = 4096
 TELEGRAM_API_BASE_URL = "https://api.telegram.org"
+
+_HTML_TOKEN_PATTERN = re.compile(
+    r"(?P<tag></?[a-zA-Z][a-zA-Z0-9-]*(?:\s[^<>]*)?/?>)"
+    r"|(?P<entity>&(?:#[0-9]+|#x[0-9a-fA-F]+|[a-zA-Z][a-zA-Z0-9]*);)"
+)
 
 
 class NotificationError(RuntimeError):
@@ -276,6 +282,122 @@ def split_message(text: str, max_length: int = TELEGRAM_MAX_MESSAGE_LENGTH) -> l
     return chunks
 
 
+def _closing_tags_str(open_tags: list[tuple[str, str]]) -> str:
+    """Construit la séquence de balises fermantes correspondant aux balises ouvertes."""
+    return "".join(f"</{name}>" for name, _ in reversed(open_tags))
+
+
+def _closing_tags_len(open_tags: list[tuple[str, str]]) -> int:
+    """Calcule la longueur totale des balises fermantes pour `open_tags`."""
+    return sum(len(name) + 3 for name, _ in open_tags)
+
+
+def _apply_html_tag(stack: list[tuple[str, str]], tag: str) -> bool:
+    """Met à jour la pile des balises ouvertes et retourne True pour une balise ouvrante."""
+    if tag.endswith("/>"):
+        return False
+    if tag.startswith("</"):
+        tag_name = tag[2:-1].strip().lower()
+        for idx in range(len(stack) - 1, -1, -1):
+            if stack[idx][0] == tag_name:
+                del stack[idx]
+                break
+        return False
+    tag_name = tag[1:-1].split(None, 1)[0].lower()
+    stack.append((tag_name, tag))
+    return True
+
+
+def split_html_message(text: str, max_length: int = TELEGRAM_MAX_MESSAGE_LENGTH) -> list[str]:
+    """Découpe un texte HTML Telegram sans couper de balise ni d'entité, en refermant/réouvrant les balises."""
+    if max_length < 1:
+        raise ValueError("max_length doit être supérieur ou égal à 1.")
+    if len(text) <= max_length:
+        return [text]
+
+    chunks: list[str] = []
+    remaining = text
+    active_tags: list[tuple[str, str]] = []
+
+    while remaining:
+        prefix = "".join(open_tag for _, open_tag in active_tags)
+        budget = max_length - len(prefix)
+
+        if budget <= 0:
+            # Cas dégénéré : les balises réouvertes dépassent déjà max_length.
+            active_tags = []
+            prefix = ""
+            budget = max_length
+
+        if len(remaining) <= budget:
+            chunks.append(prefix + remaining)
+            break
+
+        stack = list(active_tags)
+        pos = 0
+        has_visible_content = False
+
+        best_double_nl: tuple[int, list[tuple[str, str]]] | None = None
+        best_nl: tuple[int, list[tuple[str, str]]] | None = None
+        best_space: tuple[int, list[tuple[str, str]]] | None = None
+        best_safe: tuple[int, list[tuple[str, str]]] | None = None
+
+        while pos < len(remaining) and pos < budget:
+            match = _HTML_TOKEN_PATTERN.match(remaining, pos)
+            if match is not None:
+                token_end = match.end()
+                if token_end > budget:
+                    break
+                is_opening_tag = False
+                if match.group("tag") is not None:
+                    is_opening_tag = _apply_html_tag(stack, match.group("tag"))
+                    if not is_opening_tag:
+                        has_visible_content = True
+                else:
+                    # Entité HTML (&amp;, &lt;, etc.) traitée comme un bloc insécable.
+                    has_visible_content = True
+                pos = token_end
+                if is_opening_tag:
+                    # Évite de couper juste après une balise ouvrante (produirait <tag></tag>).
+                    continue
+            else:
+                ch = remaining[pos]
+                if ch not in (" ", "\n", "\r", "\t"):
+                    has_visible_content = True
+                pos += 1
+
+            closing_len = _closing_tags_len(stack)
+            if has_visible_content and pos + closing_len <= budget:
+                snapshot = list(stack)
+                best_safe = (pos, snapshot)
+                if remaining.startswith("\n\n", pos):
+                    best_double_nl = (pos, snapshot)
+                elif remaining.startswith("\n", pos):
+                    best_nl = (pos, snapshot)
+                elif remaining.startswith(" ", pos):
+                    best_space = (pos, snapshot)
+
+        chosen = best_double_nl or best_nl or best_space or best_safe
+        if chosen is None:
+            # Cas dégénéré où un jeton unique dépasse `budget` : on avance pour garantir la terminaison.
+            fallback_slice = remaining[:budget]
+            if not fallback_slice:
+                break
+            chunks.append(prefix + fallback_slice)
+            remaining = remaining[len(fallback_slice) :].lstrip("\n ")
+            active_tags = []
+            continue
+
+        split_at, end_tags = chosen
+        body = remaining[:split_at].rstrip()
+        suffix = _closing_tags_str(end_tags)
+        chunks.append(prefix + body + suffix)
+        remaining = remaining[split_at:].lstrip("\n ")
+        active_tags = end_tags
+
+    return chunks
+
+
 def _sanitize_secret(message: str, secret: str) -> str:
     """Masque un secret éventuel dans un message d'erreur ou de log."""
     if not secret:
@@ -329,7 +451,12 @@ class TelegramBatchNotifier:
         self._send_text(text)
 
     def _send_text(self, text: str) -> None:
-        for chunk in split_message(text, max_length=self._max_message_length):
+        chunks = (
+            split_html_message(text, max_length=self._max_message_length)
+            if self._parse_mode == "HTML"
+            else split_message(text, max_length=self._max_message_length)
+        )
+        for chunk in chunks:
             self._post_chunk(chunk)
 
     def _post_chunk(self, text: str) -> None:

@@ -1,6 +1,7 @@
 """Tests initiaux des contrats Pydantic de Meal Planner."""
 
 from datetime import UTC, datetime
+from typing import Any
 
 import pytest
 from pydantic import ValidationError
@@ -56,3 +57,18 @@ def test_recipe_batch_rejects_empty_recipes_and_invalid_month() -> None:
             constraints=MealConstraints(month=11),
             recipes=[],
         )
+
+
+@pytest.mark.parametrize("invalid_profile", [123, 45.6, True, ["ligne 1"], {"a": "b"}])
+def test_user_preferences_rejects_non_str_profile_markdown_with_validation_error(
+    invalid_profile: Any,
+) -> None:
+    with pytest.raises(ValidationError):
+        UserPreferences(profile_markdown=invalid_profile)
+
+
+def test_user_preferences_normalizes_profile_markdown() -> None:
+    assert UserPreferences(profile_markdown="  Mon profil culinaire  ").profile_markdown == (
+        "Mon profil culinaire"
+    )
+    assert UserPreferences.model_validate({"profile_markdown": None}).profile_markdown == ""

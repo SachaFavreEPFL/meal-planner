@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import io
 import json
+import re
 import urllib.error
 from datetime import UTC, datetime
 from pathlib import Path
@@ -28,6 +29,7 @@ from meal_planner.notifier import (
     format_nutrition_summary_message,
     format_recipes_message,
     format_shopping_list_message,
+    split_html_message,
     split_message,
 )
 
@@ -162,6 +164,76 @@ def test_split_message_handles_unbreakable_line_and_invalid_limit() -> None:
         split_message("abc", max_length=0)
 
 
+_VALID_HTML_TAG_RE = re.compile(r"</?[a-zA-Z][a-zA-Z0-9-]*(?:\s[^<>]*)?/?>")
+_BROKEN_ENTITY_RE = re.compile(r"&(?!(?:#[0-9]+|#x[0-9a-fA-F]+|[a-zA-Z][a-zA-Z0-9]*);)")
+
+
+def _assert_balanced_telegram_html(chunk: str) -> None:
+    """Vérifie qu'un segment HTML n'a ni balise/entité tronquée ni balise non équilibrée."""
+    without_tags = _VALID_HTML_TAG_RE.sub("", chunk)
+    assert "<" not in without_tags, f"Balise HTML tronquée dans : {chunk!r}"
+    assert ">" not in without_tags, f"Balise HTML tronquée dans : {chunk!r}"
+    assert _BROKEN_ENTITY_RE.search(without_tags) is None, f"Entité HTML tronquée dans : {chunk!r}"
+
+    stack: list[str] = []
+    for match in _VALID_HTML_TAG_RE.finditer(chunk):
+        tag = match.group(0)
+        if tag.endswith("/>"):
+            continue
+        if tag.startswith("</"):
+            closing_name = tag[2:-1].strip().lower()
+            assert stack, f"Balise fermante inattendue {tag!r} dans : {chunk!r}"
+            opening_name = stack.pop()
+            assert opening_name == closing_name, (
+                f"Déséquilibre HTML ({opening_name!r} vs {closing_name!r}) dans : {chunk!r}"
+            )
+        else:
+            opening_name = tag[1:-1].split(None, 1)[0].lower()
+            stack.append(opening_name)
+
+    assert not stack, f"Balises non refermées {stack!r} dans : {chunk!r}"
+
+
+def test_split_html_message_balances_tags_and_preserves_entities() -> None:
+    short = "<b>Court</b> &amp; valide"
+    assert split_html_message(short, max_length=100) == [short]
+
+    with pytest.raises(ValueError):
+        split_html_message(short, max_length=0)
+
+    long_html = (
+        "<b>Recette de saison : <i>dahl &amp; légumes &lt;rôtis&gt;</i> avec "
+        '<a href="https://example.com/recette-longue">un lien détaillé vers la source</a> '
+        "et une description suffisamment longue pour forcer plusieurs découpages</b>"
+    )
+    max_len = 75
+    chunks = split_html_message(long_html, max_length=max_len)
+
+    assert len(chunks) >= 3
+    for chunk in chunks:
+        assert len(chunk) <= max_len
+        _assert_balanced_telegram_html(chunk)
+
+    # La balise <b> ouverte au début doit être fermée au 1er chunk et réouverte au 2e.
+    assert chunks[0].endswith("</b>")
+    assert chunks[1].startswith("<b>")
+    # Les entités HTML et le lien doivent rester intacts après découpage.
+    joined = " ".join(chunks)
+    assert "&amp;" in joined
+    assert "&lt;rôtis&gt;" in joined
+    assert '<a href="https://example.com/recette-longue">' in joined
+
+
+def test_split_html_message_never_cuts_entity_on_boundary() -> None:
+    text = "<b>" + ("a &amp; b &lt; c " * 6).strip() + "</b>"
+    for limit in range(20, 45):
+        chunks = split_html_message(text, max_length=limit)
+        assert len(chunks) >= 2
+        for chunk in chunks:
+            assert len(chunk) <= limit
+            _assert_balanced_telegram_html(chunk)
+
+
 def _mock_urlopen_ok() -> MagicMock:
     response = MagicMock()
     response.read.return_value = json.dumps({"ok": True, "result": {"message_id": 1}}).encode("utf-8")
@@ -241,6 +313,68 @@ def test_telegram_notifier_splits_long_message() -> None:
     for call in mock_urlopen.call_args_list:
         payload = json.loads(call.args[0].data.decode("utf-8"))
         assert len(payload["text"]) <= 120
+
+
+def test_telegram_notifier_html_split_keeps_balanced_tags_and_entities() -> None:
+    batch = RecipeBatch(
+        generated_at=datetime(2026, 11, 15, 10, 0, tzinfo=UTC),
+        constraints=MealConstraints(
+            recipe_count=2,
+            servings=2,
+            max_prep_minutes=30,
+            month=11,
+            region="Auvergne-Rhône-Alpes & Provence",
+        ),
+        recipes=[
+            Recipe(
+                title="Curry <doux> & lentilles corail aux épices d'automne",
+                prep_minutes=25,
+                servings=2,
+                ingredients=[
+                    Ingredient(name="lentilles corail & pois cassés", quantity=200, unit="g", aisle="epicerie_salee"),
+                    Ingredient(name="lait de coco <bio>", quantity=20, unit="cl", aisle="epicerie_salee"),
+                ],
+                steps=[
+                    "Rincer soigneusement les lentilles & faire revenir les épices dans l'huile d'olive.",
+                    "Verser le lait de coco, couvrir & laisser mijoter doucement pendant 20 minutes.",
+                ],
+                protein_sources=["légumineuses & graines"],
+                source_url="https://example.com/recettes/curry-lentilles?portion=2&format=full",
+            ),
+            Recipe(
+                title="Poêlée de tofu fumé & brocolis croquants",
+                prep_minutes=20,
+                servings=2,
+                ingredients=[
+                    Ingredient(name="tofu fumé", quantity=250, unit="g", aisle="frais"),
+                    Ingredient(name="brocoli", quantity=1, unit="piece", aisle="fruits_legumes"),
+                ],
+                steps=[
+                    "Couper le tofu en dés réguliers & blanchir les fleurettes de brocoli.",
+                    "Faire sauter à feu vif avec sauce soja & graines de sésame grillées.",
+                ],
+                protein_sources=["soja"],
+                source_url="https://example.com/recettes/poelee-tofu-brocoli",
+            ),
+        ],
+    )
+    max_len = 140
+    notifier = TelegramBatchNotifier(
+        bot_token="tok",
+        chat_id="123",
+        parse_mode="HTML",
+        max_message_length=max_len,
+    )
+
+    with patch("urllib.request.urlopen", return_value=_mock_urlopen_ok()) as mock_urlopen:
+        notifier.send_recipes(batch)
+
+    assert mock_urlopen.call_count > 1
+    for call in mock_urlopen.call_args_list:
+        payload = json.loads(call.args[0].data.decode("utf-8"))
+        assert payload["parse_mode"] == "HTML"
+        assert len(payload["text"]) <= max_len
+        _assert_balanced_telegram_html(payload["text"])
 
 
 def test_telegram_notifier_masks_token_in_exceptions() -> None:

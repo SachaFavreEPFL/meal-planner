@@ -12,6 +12,7 @@ from meal_planner.contracts import (
 )
 
 DEFAULT_PREFERENCES_PATH = Path("data/preferences.json")
+DEFAULT_PROFILE_PATH = Path("data/profile.md")
 DEFAULT_HISTORY_PATH = Path("data/history.json")
 
 
@@ -46,20 +47,39 @@ def _atomic_write_text(path: Path, content: str) -> None:
 class JsonPreferencesStore:
     """Implémentation JSON de `PreferencesStore`."""
 
-    def __init__(self, path: Path | str = DEFAULT_PREFERENCES_PATH) -> None:
+    def __init__(
+        self,
+        path: Path | str = DEFAULT_PREFERENCES_PATH,
+        profile_path: Path | str | None = None,
+    ) -> None:
         self._path = Path(path)
+        self._profile_path = (
+            Path(profile_path) if profile_path is not None else self._path.parent / "profile.md"
+        )
 
     @property
     def path(self) -> Path:
         """Chemin du fichier JSON des préférences."""
         return self._path
 
+    @property
+    def profile_path(self) -> Path:
+        """Chemin du fichier Markdown de profil culinaire."""
+        return self._profile_path
+
     def load(self) -> UserPreferences:
-        """Charge les préférences ou retourne les valeurs par défaut si le fichier est absent."""
-        if not self._path.exists():
-            return UserPreferences()
-        raw = self._path.read_text(encoding="utf-8")
-        return UserPreferences.model_validate_json(raw)
+        """Charge les préférences (JSON + profil Markdown optionnel) ou les valeurs par défaut."""
+        if self._path.exists():
+            raw = self._path.read_text(encoding="utf-8")
+            prefs = UserPreferences.model_validate_json(raw)
+        else:
+            prefs = UserPreferences()
+
+        if self._profile_path.exists():
+            profile_text = self._profile_path.read_text(encoding="utf-8").strip()
+            if profile_text:
+                return prefs.model_copy(update={"profile_markdown": profile_text})
+        return prefs
 
     def save(self, preferences: UserPreferences) -> None:
         """Enregistre les préférences de manière atomique."""

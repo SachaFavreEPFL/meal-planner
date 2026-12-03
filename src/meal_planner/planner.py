@@ -344,6 +344,69 @@ def _find_non_vegetarian_violations(recipes: list[Recipe]) -> list[str]:
     return violations
 
 
+def _build_terms_pattern(terms: list[str]) -> re.Pattern[str] | None:
+    """Compile une regex insensible à la casse avec frontières de mots pour une liste de termes."""
+    cleaned = [term.strip() for term in terms if term.strip()]
+    if not cleaned:
+        return None
+    escaped = "|".join(
+        re.escape(term) for term in sorted(cleaned, key=len, reverse=True)
+    )
+    return re.compile(rf"(?<!\w)(?:{escaped})(?!\w)", re.IGNORECASE)
+
+
+def _find_banned_ingredient_violations(
+    recipes: list[Recipe],
+    banned_ingredients: list[str],
+) -> list[str]:
+    """Retourne les ingrédients bannis détectés dans les recettes."""
+    pattern = _build_terms_pattern(banned_ingredients)
+    if pattern is None:
+        return []
+    violations: list[str] = []
+    for recipe in recipes:
+        for ingredient in recipe.ingredients:
+            match = pattern.search(ingredient.name)
+            if match:
+                violations.append(
+                    f"{recipe.title}: ingrédient banni « {match.group(0)} » dans « {ingredient.name} »"
+                )
+    return violations
+
+
+def _find_banned_dish_violations(
+    recipes: list[Recipe],
+    banned_dishes: list[str],
+) -> list[str]:
+    """Retourne les plats bannis détectés dans les titres ou tags des recettes."""
+    pattern = _build_terms_pattern(banned_dishes)
+    if pattern is None:
+        return []
+    violations: list[str] = []
+    for recipe in recipes:
+        for text in (recipe.title, *recipe.tags):
+            match = pattern.search(text)
+            if match:
+                violations.append(
+                    f"{recipe.title}: plat banni « {match.group(0)} » dans « {text} »"
+                )
+    return violations
+
+
+def _find_prep_time_violations(
+    recipes: list[Recipe],
+    max_prep_minutes: int,
+) -> list[str]:
+    """Retourne les recettes dépassant le temps de préparation maximum autorisé."""
+    violations: list[str] = []
+    for recipe in recipes:
+        if recipe.prep_minutes > max_prep_minutes:
+            violations.append(
+                f"{recipe.title}: {recipe.prep_minutes} min > max {max_prep_minutes} min"
+            )
+    return violations
+
+
 def _build_prompt(
     constraints: MealConstraints,
     preferences: UserPreferences,
@@ -352,27 +415,27 @@ def _build_prompt(
 ) -> str:
     """Construit le prompt utilisateur injectant saison, contraintes et préférences."""
     month_name = _FRENCH_MONTHS.get(constraints.month, str(constraints.month))
+    region = constraints.region or preferences.region
+    is_vegetarian = constraints.vegetarian or preferences.vegetarian
+
     lines: list[str] = [
         f"Génère un lot de {constraints.recipe_count} recettes de saison en français.",
         f"- Mois courant : {month_name}",
-        f"- Région : {constraints.region}",
+        f"- Région : {region}",
         f"- Nombre de portions par recette : {constraints.servings}",
         f"- Temps de préparation maximum : {constraints.max_prep_minutes} minutes",
     ]
 
-    if constraints.vegetarian:
+    if is_vegetarian:
         lines.append(
             "- Régime STRICTEMENT végétarien : aucune viande, volaille, charcuterie, "
             "poisson, fruit de mer, bouillon carné ou gélatine animale."
         )
 
-    lines.append(
-        "- Varie explicitement les sources de protéines végétales sur le lot "
-        "(légumineuses, œufs, tofu/tempeh, produits laitiers, oléagineux)."
-    )
+    lines.append("- Varie explicitement les sources de protéines sur le lot.")
     lines.append(
         "- Utilise la recherche Google pour sourcer de vraies recettes existantes "
-        "(Marmiton, 750g, blogs culinaires fiables) et renseigne `source_url`."
+        "et renseigne `source_url`."
     )
 
     if preferences.dietary_notes:
@@ -397,6 +460,11 @@ def _build_prompt(
         lines.append(
             f"- Restes/ingrédients à écouler en priorité : {', '.join(constraints.leftovers)}"
         )
+
+    if preferences.profile_markdown:
+        lines.append("")
+        lines.append("Profil culinaire de l'utilisateur :")
+        lines.append(preferences.profile_markdown)
 
     if retry_feedback:
         lines.append("")
@@ -554,6 +622,9 @@ class GeminiRecipePlanner:
         self,
         response_data: dict[str, Any],
         constraints: MealConstraints,
+        *,
+        vegetarian: bool = False,
+        preferences: UserPreferences | None = None,
     ) -> RecipeBatch:
         candidates = response_data.get("candidates")
         if not isinstance(candidates, list) or not candidates:
@@ -598,12 +669,47 @@ class GeminiRecipePlanner:
             recipes=[Recipe.model_validate(item) for item in recipes_payload],
         )
 
-        if constraints.vegetarian:
-            violations = _find_non_vegetarian_violations(batch.recipes)
-            if violations:
-                raise ValueError(
-                    "Recettes non-végétariennes détectées : " + "; ".join(violations)
+        errors: list[str] = []
+
+        if vegetarian or constraints.vegetarian or (preferences is not None and preferences.vegetarian):
+            non_veg = _find_non_vegetarian_violations(batch.recipes)
+            if non_veg:
+                errors.append(
+                    "Recettes non-végétariennes détectées : " + "; ".join(non_veg)
                 )
+
+        if preferences is not None:
+            banned_ing = _find_banned_ingredient_violations(
+                batch.recipes, preferences.banned_ingredients
+            )
+            if banned_ing:
+                errors.append(
+                    "Ingrédients bannis détectés : " + "; ".join(banned_ing)
+                )
+            banned_dish = _find_banned_dish_violations(
+                batch.recipes, preferences.banned_dishes
+            )
+            if banned_dish:
+                errors.append(
+                    "Plats bannis détectés : " + "; ".join(banned_dish)
+                )
+
+        prep_violations = _find_prep_time_violations(
+            batch.recipes, constraints.max_prep_minutes
+        )
+        if prep_violations:
+            errors.append(
+                "Temps de préparation dépassé : " + "; ".join(prep_violations)
+            )
+
+        if len(batch.recipes) != constraints.recipe_count:
+            errors.append(
+                f"Nombre de recettes incorrect : {len(batch.recipes)} reçue(s), "
+                f"{constraints.recipe_count} attendue(s)."
+            )
+
+        if errors:
+            raise ValueError(" | ".join(errors))
 
         return batch
 
@@ -628,7 +734,12 @@ class GeminiRecipePlanner:
             )
             response_data = self._call_gemini(prompt, api_key)
             try:
-                return self._parse_response(response_data, constraints)
+                return self._parse_response(
+                    response_data,
+                    constraints,
+                    vegetarian=constraints.vegetarian or preferences.vegetarian,
+                    preferences=preferences,
+                )
             except (json.JSONDecodeError, ValidationError, ValueError) as exc:
                 last_error = _sanitize_secret(str(exc), api_key)
                 retry_feedback = last_error

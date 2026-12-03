@@ -25,7 +25,11 @@ from meal_planner.contracts import (  # noqa: E402
     MealConstraints,
     UserPreferences,
 )
-from meal_planner.notifier import MarkdownBatchNotifier, TelegramBatchNotifier  # noqa: E402
+from meal_planner.notifier import (  # noqa: E402
+    MarkdownBatchNotifier,
+    NotificationError,
+    TelegramBatchNotifier,
+)
 from meal_planner.planner import GeminiRecipePlanner, PlannerError  # noqa: E402
 from meal_planner.storage import JsonHistoryStore, JsonPreferencesStore  # noqa: E402
 
@@ -204,6 +208,7 @@ def main(
     prefs_store: JsonPreferencesStore | None = None,
     history_store: JsonHistoryStore | None = None,
     planner: GeminiRecipePlanner | None = None,
+    notifier: BatchNotifier | None = None,
     input_fn: Callable[[str], str] = input,
 ) -> int:
     """Point d'entrée principal du CLI `meal_planner`."""
@@ -271,7 +276,9 @@ def main(
         servings=servings,
         max_prep_minutes=max_prep,
         month=datetime.now().month,
+        region=prefs.region,
         leftovers=leftovers,
+        vegetarian=prefs.vegetarian,
     )
 
     resolved_planner = planner or GeminiRecipePlanner(api_key=api_key)
@@ -288,11 +295,12 @@ def main(
         return 1
 
     shopping_list = DeterministicShoppingAggregator().build_shopping_list(batch, prefs)
-    resolved_history_store.append_batch(batch)
 
-    notifier: BatchNotifier
-    if use_dry_run:
-        notifier = MarkdownBatchNotifier(
+    resolved_notifier: BatchNotifier
+    if notifier is not None:
+        resolved_notifier = notifier
+    elif use_dry_run:
+        resolved_notifier = MarkdownBatchNotifier(
             stream=sys.stdout,
             output_path=args.output,
         )
@@ -303,10 +311,16 @@ def main(
         except RuntimeError as exc:
             print(f"Erreur Telegram : {exc}", file=sys.stderr)
             return 1
-        notifier = TelegramBatchNotifier(bot_token=bot_token, chat_id=chat_id)
+        resolved_notifier = TelegramBatchNotifier(bot_token=bot_token, chat_id=chat_id)
 
-    notifier.send_recipes(batch)
-    notifier.send_shopping_list(shopping_list)
+    try:
+        resolved_notifier.send_recipes(batch)
+        resolved_notifier.send_shopping_list(shopping_list)
+    except NotificationError as exc:
+        print(f"Échec d'envoi des notifications : {exc}", file=sys.stderr)
+        return 1
+
+    resolved_history_store.append_batch(batch)
 
     if args.nutrition:
         print(
