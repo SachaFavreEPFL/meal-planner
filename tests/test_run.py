@@ -79,6 +79,7 @@ def test_main_loads_api_key_from_env_file_and_runs_dry_run(
     env_path = tmp_path / ".env"
     env_path.write_text('GEMINI_API_KEY="file-gemini-key"\n', encoding="utf-8")
     prefs_store = JsonPreferencesStore(tmp_path / "preferences.json")
+    prefs_store.save(UserPreferences(vegetarian=True, gluten_free=True))
     history_store = JsonHistoryStore(tmp_path / "history.json")
     fake_planner = _FakePlanner()
 
@@ -94,6 +95,8 @@ def test_main_loads_api_key_from_env_file_and_runs_dry_run(
     assert fake_planner.last_constraints is not None
     assert fake_planner.last_constraints.recipe_count == 2
     assert fake_planner.last_constraints.leftovers == ["courgettes"]
+    assert fake_planner.last_constraints.vegetarian is True
+    assert fake_planner.last_constraints.gluten_free is True
 
     stdout = capsys.readouterr().out
     assert "Dahl de lentilles corail" in stdout
@@ -143,6 +146,55 @@ def test_main_updates_preferences_with_ban_and_like(
     saved_prefs = prefs_store.load()
     assert "coriandre" in saved_prefs.banned_ingredients
     assert "gratin" in saved_prefs.favorite_dishes
+
+
+def test_main_ban_and_like_normalize_deduplicate_and_preserve_profile_markdown(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("GEMINI_API_KEY", "already-set")
+    env_path = tmp_path / ".env"
+    prefs_path = tmp_path / "preferences.json"
+    profile_path = tmp_path / "profile.md"
+    profile_path.write_text("# Profil\nCuisine simple", encoding="utf-8")
+
+    prefs_store = JsonPreferencesStore(prefs_path, profile_path=profile_path)
+    prefs_store.save(
+        UserPreferences(
+            banned_ingredients=["coriandre"],
+            banned_dishes=["coriandre"],
+            favorite_dishes=["gratin"],
+        )
+    )
+    history_store = JsonHistoryStore(tmp_path / "history.json")
+    fake_planner = _FakePlanner()
+
+    exit_code = cli_run.main(
+        [
+            "--non-interactive",
+            "--dry-run",
+            "--ban",
+            "  Coriandre  ,  Poivron  ",
+            "--ban",
+            "POIVRON",
+            "--like",
+            "  Gratin , Dahl  de  lentilles ",
+        ],
+        env_path=env_path,
+        prefs_store=prefs_store,
+        history_store=history_store,
+        planner=fake_planner,  # type: ignore[arg-type]
+    )
+
+    assert exit_code == 0
+    assert fake_planner.last_preferences is not None
+    assert fake_planner.last_preferences.profile_markdown == "# Profil\nCuisine simple"
+
+    saved_prefs = prefs_store.load()
+    assert saved_prefs.banned_ingredients == ["coriandre", "poivron"]
+    assert saved_prefs.banned_dishes == ["coriandre", "poivron"]
+    assert saved_prefs.favorite_dishes == ["gratin", "dahl de lentilles"]
+    assert "profile_markdown" not in prefs_path.read_text(encoding="utf-8")
 
 
 class _FailingNotifier:
@@ -206,6 +258,7 @@ def test_main_missing_telegram_credentials_does_not_persist_history(
 
     assert exit_code == 1
     assert "TELEGRAM_BOT_TOKEN" in capsys.readouterr().err
+    assert fake_planner.last_constraints is None
     assert history_store.recent_titles() == []
 
 
@@ -296,7 +349,13 @@ def test_interactive_accepts_recipes_with_enter_and_o(
     prefs_store = JsonPreferencesStore(tmp_path / "preferences.json")
     history_store = JsonHistoryStore(tmp_path / "history.json")
     planner = _ScriptedPlanner(
-        [[_make_recipe("Curry de pois chiches"), _make_recipe("Gratin de courgettes")]]
+        [
+            [
+                _make_recipe("Curry de pois chiches"),
+                _make_recipe("Gratin de courgettes"),
+                _make_recipe("Risotto aux champignons"),
+            ]
+        ]
     )
     notifier = _RecordingNotifier()
 
@@ -305,14 +364,17 @@ def test_interactive_accepts_recipes_with_enter_and_o(
         env_path=tmp_path / ".env",
         prefs_store=prefs_store,
         history_store=history_store,
-        planner=planner,  # type: ignore[arg-type]
+        planner=planner,
         notifier=notifier,
         input_fn=_make_input_fn(["", "o", ""]),
     )
 
     assert exit_code == 0
     assert len(planner.calls) == 1
+    # Pré-génération unique de target_count + 5 = 7 candidats.
+    assert planner.calls[0][0].recipe_count == 7
     assert len(notifier.batches) == 1
+    assert notifier.batches[0].constraints.recipe_count == 2
     assert [r.title for r in notifier.batches[0].recipes] == [
         "Curry de pois chiches",
         "Gratin de courgettes",
@@ -324,7 +386,7 @@ def test_interactive_accepts_recipes_with_enter_and_o(
     ]
 
 
-def test_interactive_reject_with_n_regenerates_and_sends_only_accepted(
+def test_interactive_reject_with_n_uses_prefetched_pool_in_single_call(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -334,8 +396,11 @@ def test_interactive_reject_with_n_regenerates_and_sends_only_accepted(
     history_store = JsonHistoryStore(tmp_path / "history.json")
     planner = _ScriptedPlanner(
         [
-            [_make_recipe("Plat retenu 1"), _make_recipe("Plat refusé")],
-            [_make_recipe("Plat retenu 2")],
+            [
+                _make_recipe("Plat retenu 1"),
+                _make_recipe("Plat refusé"),
+                _make_recipe("Plat retenu 2"),
+            ]
         ]
     )
     notifier = _RecordingNotifier()
@@ -345,20 +410,14 @@ def test_interactive_reject_with_n_regenerates_and_sends_only_accepted(
         env_path=tmp_path / ".env",
         prefs_store=prefs_store,
         history_store=history_store,
-        planner=planner,  # type: ignore[arg-type]
+        planner=planner,
         notifier=notifier,
         input_fn=_make_input_fn(["o", "n", "", ""]),
     )
 
     assert exit_code == 0
-    assert len(planner.calls) == 2
-    # Le second tirage ne demande que le plat manquant et exclut le plat retenu et le plat refusé.
-    second_constraints, _second_prefs, second_recent = planner.calls[1]
-    assert second_constraints.recipe_count == 1
-    assert second_recent is not None
-    assert "Plat retenu 1" in second_recent
-    assert "Plat refusé" in second_recent
-
+    # Un seul appel au planner : aucune attente supplémentaire après un refus.
+    assert len(planner.calls) == 1
     assert len(notifier.batches) == 1
     assert [r.title for r in notifier.batches[0].recipes] == [
         "Plat retenu 1",
@@ -368,7 +427,45 @@ def test_interactive_reject_with_n_regenerates_and_sends_only_accepted(
     assert prefs_store.load().banned_dishes == []
 
 
-def test_interactive_ban_with_b_persists_banned_dish_and_updates_next_draw(
+def test_interactive_enforces_max_five_rejections_on_default_count(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.setenv("GEMINI_API_KEY", "already-set")
+    monkeypatch.setattr(cli_run.sys.stdin, "isatty", lambda: True)
+    prefs_store = JsonPreferencesStore(tmp_path / "preferences.json")
+    history_store = JsonHistoryStore(tmp_path / "history.json")
+    pool = [_make_recipe(f"Plat {i}") for i in range(1, 11)]
+    planner = _ScriptedPlanner([pool])
+    notifier = _RecordingNotifier()
+
+    # 5 refus (plats 1..5), puis tentative de 6e refus sur Plat 6 (bloquée), puis acceptation 6..10.
+    answers = ["n", "n", "n", "n", "n", "n", "o", "", "", "", "", ""]
+    exit_code = cli_run.main(
+        ["--count", "5", "--servings", "2", "--max-prep", "30", "--use", ""],
+        env_path=tmp_path / ".env",
+        prefs_store=prefs_store,
+        history_store=history_store,
+        planner=planner,
+        notifier=notifier,
+        input_fn=_make_input_fn(answers),
+    )
+
+    assert exit_code == 0
+    assert len(planner.calls) == 1
+    assert planner.calls[0][0].recipe_count == 10
+    assert "Quota de refus atteint" in capsys.readouterr().err
+    assert [r.title for r in notifier.batches[0].recipes] == [
+        "Plat 6",
+        "Plat 7",
+        "Plat 8",
+        "Plat 9",
+        "Plat 10",
+    ]
+
+
+def test_interactive_ban_with_b_persists_banned_dish_in_single_call(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -379,8 +476,10 @@ def test_interactive_ban_with_b_persists_banned_dish_and_updates_next_draw(
     history_store = JsonHistoryStore(tmp_path / "history.json")
     planner = _ScriptedPlanner(
         [
-            [_make_recipe("Soupe à l'oignon")],
-            [_make_recipe("Risotto aux champignons")],
+            [
+                _make_recipe("Soupe à l'oignon"),
+                _make_recipe("Risotto aux champignons"),
+            ]
         ]
     )
     notifier = _RecordingNotifier()
@@ -390,22 +489,16 @@ def test_interactive_ban_with_b_persists_banned_dish_and_updates_next_draw(
         env_path=tmp_path / ".env",
         prefs_store=prefs_store,
         history_store=history_store,
-        planner=planner,  # type: ignore[arg-type]
+        planner=planner,
         notifier=notifier,
         input_fn=_make_input_fn(["b", "o", ""]),
     )
 
     assert exit_code == 0
-    assert len(planner.calls) == 2
+    assert len(planner.calls) == 1
     saved_prefs = prefs_store.load()
     assert saved_prefs.banned_dishes == ["soupe à l'oignon"]
     assert saved_prefs.banned_ingredients == ["coriandre"]
-
-    _second_constraints, second_prefs, second_recent = planner.calls[1]
-    assert "soupe à l'oignon" in second_prefs.banned_dishes
-    assert second_prefs.banned_ingredients == ["coriandre"]
-    assert second_recent is not None
-    assert "Soupe à l'oignon" in second_recent
 
     assert len(notifier.batches) == 1
     assert [r.title for r in notifier.batches[0].recipes] == ["Risotto aux champignons"]
@@ -516,3 +609,72 @@ def test_non_interactive_skips_recipe_validation_loop_even_on_tty(
         "chili sin carne",
         "tarte aux épinards",
     ]
+
+
+def test_main_returns_error_code_on_out_of_range_cli_constraints(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.setenv("GEMINI_API_KEY", "already-set")
+    prefs_store = JsonPreferencesStore(tmp_path / "preferences.json")
+    history_store = JsonHistoryStore(tmp_path / "history.json")
+    fake_planner = _FakePlanner()
+
+    exit_code = cli_run.main(
+        ["--non-interactive", "--dry-run", "--count", "0"],
+        env_path=tmp_path / ".env",
+        prefs_store=prefs_store,
+        history_store=history_store,
+        planner=fake_planner,  # type: ignore[arg-type]
+    )
+
+    assert exit_code == 1
+    assert "Paramètres invalides" in capsys.readouterr().err
+    assert fake_planner.last_constraints is None
+
+
+def test_main_returns_error_code_on_corrupted_preferences_json(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.setenv("GEMINI_API_KEY", "already-set")
+    prefs_path = tmp_path / "preferences.json"
+    prefs_path.write_text("{not valid json", encoding="utf-8")
+    prefs_store = JsonPreferencesStore(prefs_path)
+    history_store = JsonHistoryStore(tmp_path / "history.json")
+
+    exit_code = cli_run.main(
+        ["--non-interactive", "--dry-run"],
+        env_path=tmp_path / ".env",
+        prefs_store=prefs_store,
+        history_store=history_store,
+        planner=_FakePlanner(),  # type: ignore[arg-type]
+    )
+
+    assert exit_code == 1
+    assert "fichier de préférences" in capsys.readouterr().err
+
+
+def test_main_returns_error_code_on_corrupted_history_json(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.setenv("GEMINI_API_KEY", "already-set")
+    prefs_store = JsonPreferencesStore(tmp_path / "preferences.json")
+    history_path = tmp_path / "history.json"
+    history_path.write_text("{not valid json", encoding="utf-8")
+    history_store = JsonHistoryStore(history_path)
+
+    exit_code = cli_run.main(
+        ["--non-interactive", "--dry-run"],
+        env_path=tmp_path / ".env",
+        prefs_store=prefs_store,
+        history_store=history_store,
+        planner=_FakePlanner(),  # type: ignore[arg-type]
+    )
+
+    assert exit_code == 1
+    assert "fichier d'historique" in capsys.readouterr().err

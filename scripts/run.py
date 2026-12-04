@@ -11,6 +11,8 @@ from collections.abc import Callable
 from datetime import UTC, datetime
 from pathlib import Path
 
+from pydantic import ValidationError
+
 ROOT = Path(__file__).resolve().parents[1]
 VENV_PYTHON = ROOT / ".venv" / "bin" / "python"
 SRC_DIR = ROOT / "src"
@@ -112,6 +114,16 @@ def _prompt_text(
     return raw if raw else default
 
 
+def _format_validation_error(exc: ValidationError) -> str:
+    """Formate une `ValidationError` Pydantic en message lisible sans traceback."""
+    parts: list[str] = []
+    for err in exc.errors():
+        loc = ".".join(str(segment) for segment in err.get("loc", ()))
+        msg = str(err.get("msg", "valeur invalide"))
+        parts.append(f"{loc} : {msg}" if loc else msg)
+    return "; ".join(parts) if parts else str(exc)
+
+
 def _parse_csv_items(raw: str | None) -> list[str]:
     """Découpe une chaîne séparée par des virgules en liste nettoyée."""
     if not raw:
@@ -130,8 +142,10 @@ def _apply_preference_updates(
     if not ban_items and not like_items:
         return prefs
 
-    updated = prefs.model_copy(
-        update={
+    updated = UserPreferences.model_validate(
+        {
+            **prefs.model_dump(),
+            "profile_markdown": prefs.profile_markdown,
             "banned_ingredients": [*prefs.banned_ingredients, *ban_items],
             "banned_dishes": [*prefs.banned_dishes, *ban_items],
             "favorite_dishes": [*prefs.favorite_dishes, *like_items],
@@ -146,22 +160,8 @@ def _format_quantity(quantity: float) -> str:
     return str(int(quantity)) if quantity.is_integer() else f"{quantity:g}"
 
 
-def _merge_recent_titles(
-    history_titles: list[str],
-    accepted: list[Recipe],
-    rejected_titles: list[str],
-) -> list[str]:
-    """Fusionne historique, plats retenus et refusés sans doublons en conservant l'ordre."""
-    merged: list[str] = []
-    seen: set[str] = set()
-    candidates = [*history_titles, *(recipe.title for recipe in accepted), *rejected_titles]
-    for title in candidates:
-        cleaned = " ".join(title.split())
-        key = cleaned.lower()
-        if key and key not in seen:
-            seen.add(key)
-            merged.append(cleaned)
-    return merged
+_MAX_INTERACTIVE_REJECTIONS = 5
+_MAX_POOL_SIZE = 14  # Borne supérieure de MealConstraints.recipe_count
 
 
 def _select_recipes_interactively(
@@ -173,79 +173,86 @@ def _select_recipes_interactively(
     planner: RecipePlanner,
     input_fn: Callable[[str], str],
 ) -> tuple[RecipeBatch, UserPreferences] | None:
-    """Valide les recettes plat par plat jusqu'au quota cible ; retourne None si annulé."""
+    """Pré-génère un pool de plats en un seul appel puis valide plat par plat (5 refus max)."""
     target_count = constraints.recipe_count
-    accepted: list[Recipe] = []
-    rejected_titles: list[str] = []
+    pool_size = min(target_count + _MAX_INTERACTIVE_REJECTIONS, _MAX_POOL_SIZE)
+    pool_constraints = constraints.model_copy(update={"recipe_count": pool_size})
     current_prefs = prefs
 
     print("=== Meal Planner — Validation des recettes ===")
-    while len(accepted) < target_count:
-        remaining = target_count - len(accepted)
-        batch_constraints = constraints.model_copy(update={"recipe_count": remaining})
-        recent_titles = _merge_recent_titles(
-            history_store.recent_titles(),
-            accepted,
-            rejected_titles,
+    print(f"Génération de {pool_size} propositions en cours...")
+    LOGGER.info("Pré-génération de %d recette(s) candidate(s)...", pool_size)
+    candidate_batch = planner.generate(
+        pool_constraints,
+        current_prefs,
+        recent_titles=history_store.recent_titles(),
+    )
+    candidates = candidate_batch.recipes
+    if len(candidates) < target_count:
+        raise PlannerError(
+            f"Le générateur n'a retourné que {len(candidates)} recette(s) "
+            f"pour {target_count} demandée(s)."
         )
-        LOGGER.info("Génération de %d recette(s) candidate(s)...", remaining)
-        candidate_batch = planner.generate(
-            batch_constraints,
-            current_prefs,
-            recent_titles=recent_titles,
-        )
-        if not candidate_batch.recipes:
-            raise PlannerError("Le générateur n'a retourné aucune recette.")
 
-        for recipe in candidate_batch.recipes:
-            if len(accepted) >= target_count:
+    max_rejections = len(candidates) - target_count
+    accepted: list[Recipe] = []
+    rejections = 0
+
+    for recipe in candidates:
+        if len(accepted) >= target_count:
+            break
+        remaining_rejections = max_rejections - rejections
+        print(
+            f"[{len(accepted)}/{target_count} retenus | "
+            f"{remaining_rejections} refus restant(s)] "
+            f"{recipe.title} ({recipe.prep_minutes} min)"
+        )
+        prompt = (
+            "Action [Entrée/o=garder, n=refuser, b=bannir, d=détails, q=quitter] : "
+            if remaining_rejections > 0
+            else "Action [Entrée/o=garder, d=détails, q=quitter — 0 refus restant] : "
+        )
+        while True:
+            choice = input_fn(prompt).strip().lower()
+            if choice in ("", "o"):
+                accepted.append(recipe)
                 break
-            print(
-                f"[{len(accepted)}/{target_count} retenus] "
-                f"{recipe.title} ({recipe.prep_minutes} min)"
-            )
-            while True:
-                choice = (
-                    input_fn(
-                        "Action [Entrée/o=garder, n=refuser, b=bannir, d=détails, q=quitter] : "
-                    )
-                    .strip()
-                    .lower()
-                )
-                if choice in ("", "o"):
-                    accepted.append(recipe)
-                    break
-                if choice == "n":
-                    rejected_titles.append(recipe.title)
-                    break
-                if choice == "b":
-                    rejected_titles.append(recipe.title)
-                    normalized_dish = " ".join(recipe.title.split()).lower()
-                    updated_banned = (
-                        [*current_prefs.banned_dishes, normalized_dish]
-                        if normalized_dish and normalized_dish not in current_prefs.banned_dishes
-                        else list(current_prefs.banned_dishes)
-                    )
-                    current_prefs = current_prefs.model_copy(
-                        update={"banned_dishes": updated_banned}
-                    )
-                    prefs_store.save(current_prefs)
-                    print(f"Plat banni définitivement : {recipe.title}")
-                    break
-                if choice == "d":
-                    print(f"Ingrédients ({recipe.servings} portions) :")
-                    for ingredient in recipe.ingredients:
-                        qty = _format_quantity(ingredient.quantity)
-                        print(f"  - {ingredient.name} : {qty} {ingredient.unit}")
-                    continue
-                if choice == "q":
-                    print("Sélection annulée. Aucun message envoyé.")
-                    return None
+            if choice in ("n", "b") and remaining_rejections <= 0:
                 print(
-                    "Saisie invalide. Touches valides : Entrée/o (garder), n (refuser), "
-                    "b (bannir), d (détails), q (quitter).",
+                    "Quota de refus atteint (0 refus restant) : "
+                    "gardez ce plat (Entrée/o), consultez les détails (d) ou quittez (q).",
                     file=sys.stderr,
                 )
+                continue
+            if choice == "n":
+                rejections += 1
+                break
+            if choice == "b":
+                rejections += 1
+                current_prefs = UserPreferences.model_validate(
+                    {
+                        **current_prefs.model_dump(),
+                        "profile_markdown": current_prefs.profile_markdown,
+                        "banned_dishes": [*current_prefs.banned_dishes, recipe.title],
+                    }
+                )
+                prefs_store.save(current_prefs)
+                print(f"Plat banni définitivement : {recipe.title}")
+                break
+            if choice == "d":
+                print(f"Ingrédients ({recipe.servings} portions) :")
+                for ingredient in recipe.ingredients:
+                    qty = _format_quantity(ingredient.quantity)
+                    print(f"  - {ingredient.name} : {qty} {ingredient.unit}")
+                continue
+            if choice == "q":
+                print("Sélection annulée. Aucun message envoyé.")
+                return None
+            print(
+                "Saisie invalide. Touches valides : Entrée/o (garder), n (refuser), "
+                "b (bannir), d (détails), q (quitter).",
+                file=sys.stderr,
+            )
 
     final_batch = RecipeBatch(
         generated_at=datetime.now(UTC),
@@ -324,7 +331,7 @@ def main(
     env_path: Path = DEFAULT_ENV_PATH,
     prefs_store: JsonPreferencesStore | None = None,
     history_store: JsonHistoryStore | None = None,
-    planner: GeminiRecipePlanner | None = None,
+    planner: RecipePlanner | None = None,
     notifier: BatchNotifier | None = None,
     input_fn: Callable[[str], str] = input,
 ) -> int:
@@ -344,11 +351,19 @@ def main(
 
     ban_items = [item for raw in args.ban for item in _parse_csv_items(raw)]
     like_items = [item for raw in args.like for item in _parse_csv_items(raw)]
-    prefs = _apply_preference_updates(
-        resolved_prefs_store,
-        ban_items=ban_items,
-        like_items=like_items,
-    )
+    try:
+        prefs = _apply_preference_updates(
+            resolved_prefs_store,
+            ban_items=ban_items,
+            like_items=like_items,
+        )
+    except ValidationError as exc:
+        print(
+            f"Erreur dans le fichier de préférences ({resolved_prefs_store.path}) : "
+            f"{_format_validation_error(exc)}",
+            file=sys.stderr,
+        )
+        return 1
 
     try:
         api_key = _require_api_key("GEMINI_API_KEY", env_path=env_path)
@@ -356,11 +371,29 @@ def main(
         print(f"Erreur : {exc}", file=sys.stderr)
         return 1
 
+    use_dry_run = bool(args.dry_run)
+    resolved_notifier: BatchNotifier
+    if notifier is not None:
+        resolved_notifier = notifier
+    elif use_dry_run:
+        resolved_notifier = MarkdownBatchNotifier(
+            stream=sys.stdout,
+            output_path=args.output,
+        )
+    else:
+        # Vérification avant l'appel Gemini pour ne pas consommer de tokens si Telegram est mal configuré.
+        try:
+            bot_token = _require_api_key("TELEGRAM_BOT_TOKEN", env_path=env_path)
+            chat_id = _require_api_key("TELEGRAM_CHAT_ID", env_path=env_path)
+        except RuntimeError as exc:
+            print(f"Erreur Telegram : {exc}", file=sys.stderr)
+            return 1
+        resolved_notifier = TelegramBatchNotifier(bot_token=bot_token, chat_id=chat_id)
+
     recipe_count = args.count if args.count is not None else 5
     servings = args.servings if args.servings is not None else prefs.default_servings
     max_prep = args.max_prep if args.max_prep is not None else prefs.default_max_prep_minutes
     leftovers = _parse_csv_items(args.use)
-    use_dry_run = bool(args.dry_run)
 
     if interactive:
         print("=== Meal Planner — Configuration du lot ===")
@@ -388,15 +421,23 @@ def main(
             )
             leftovers = _parse_csv_items(raw_leftovers)
 
-    constraints = MealConstraints(
-        recipe_count=recipe_count,
-        servings=servings,
-        max_prep_minutes=max_prep,
-        month=datetime.now().month,
-        region=prefs.region,
-        leftovers=leftovers,
-        vegetarian=prefs.vegetarian,
-    )
+    try:
+        constraints = MealConstraints(
+            recipe_count=recipe_count,
+            servings=servings,
+            max_prep_minutes=max_prep,
+            month=datetime.now().month,
+            region=prefs.region,
+            leftovers=leftovers,
+            vegetarian=prefs.vegetarian,
+            gluten_free=prefs.gluten_free,
+        )
+    except ValidationError as exc:
+        print(
+            f"Paramètres invalides : {_format_validation_error(exc)}",
+            file=sys.stderr,
+        )
+        return 1
 
     resolved_planner = planner or GeminiRecipePlanner(api_key=api_key)
 
@@ -423,25 +464,15 @@ def main(
     except PlannerError as exc:
         print(f"Échec de génération des recettes : {exc}", file=sys.stderr)
         return 1
+    except ValidationError as exc:
+        print(
+            f"Erreur dans le fichier d'historique ({resolved_history_store.path}) : "
+            f"{_format_validation_error(exc)}",
+            file=sys.stderr,
+        )
+        return 1
 
     shopping_list = DeterministicShoppingAggregator().build_shopping_list(batch, prefs)
-
-    resolved_notifier: BatchNotifier
-    if notifier is not None:
-        resolved_notifier = notifier
-    elif use_dry_run:
-        resolved_notifier = MarkdownBatchNotifier(
-            stream=sys.stdout,
-            output_path=args.output,
-        )
-    else:
-        try:
-            bot_token = _require_api_key("TELEGRAM_BOT_TOKEN", env_path=env_path)
-            chat_id = _require_api_key("TELEGRAM_CHAT_ID", env_path=env_path)
-        except RuntimeError as exc:
-            print(f"Erreur Telegram : {exc}", file=sys.stderr)
-            return 1
-        resolved_notifier = TelegramBatchNotifier(bot_token=bot_token, chat_id=chat_id)
 
     try:
         resolved_notifier.send_recipes(batch)
@@ -450,7 +481,15 @@ def main(
         print(f"Échec d'envoi des notifications : {exc}", file=sys.stderr)
         return 1
 
-    resolved_history_store.append_batch(batch)
+    try:
+        resolved_history_store.append_batch(batch)
+    except ValidationError as exc:
+        print(
+            f"Erreur dans le fichier d'historique ({resolved_history_store.path}) : "
+            f"{_format_validation_error(exc)}",
+            file=sys.stderr,
+        )
+        return 1
 
     if args.nutrition:
         print(

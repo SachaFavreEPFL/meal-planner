@@ -139,6 +139,7 @@ class MealConstraints(BaseModel):
     region: str = "France métropolitaine"
     leftovers: list[str] = Field(default_factory=list)
     vegetarian: bool = False
+    gluten_free: bool = False
 
     @field_validator("region", mode="before")
     @classmethod
@@ -160,6 +161,7 @@ class UserPreferences(BaseModel):
     default_max_prep_minutes: int = Field(default=30, ge=5, le=240)
     region: str = "France métropolitaine"
     vegetarian: bool = False
+    gluten_free: bool = False
     dietary_notes: list[str] = Field(default_factory=list)
     banned_ingredients: list[str] = Field(default_factory=list)
     banned_dishes: list[str] = Field(default_factory=list)

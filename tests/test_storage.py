@@ -179,11 +179,12 @@ def test_preferences_loads_optional_profile_markdown_and_excludes_from_json(
     profile_path.write_text("  - Matériel : four, mixeur\n  - Cuisine méditerranéenne  \n", encoding="utf-8")
 
     store = JsonPreferencesStore(prefs_path, profile_path=profile_path)
-    store.save(UserPreferences(vegetarian=True, region="Suisse romande"))
+    store.save(UserPreferences(vegetarian=True, gluten_free=True, region="Suisse romande"))
 
     assert "profile_markdown" not in prefs_path.read_text(encoding="utf-8")
 
     loaded = store.load()
     assert loaded.vegetarian is True
+    assert loaded.gluten_free is True
     assert loaded.region == "Suisse romande"
     assert loaded.profile_markdown == "- Matériel : four, mixeur\n  - Cuisine méditerranéenne"

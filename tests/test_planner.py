@@ -415,3 +415,133 @@ def test_recipe_count_mismatch_triggers_retry_and_exhaustion() -> None:
         with pytest.raises(PlannerError, match="Nombre de recettes incorrect"):
             planner.generate(constraints, preferences)
     assert mock_urlopen.call_count == 2
+
+
+def test_gluten_free_guardrail_rejects_and_allows_explicit_gf_alternatives() -> None:
+    constraints = MealConstraints(recipe_count=1, month=11, gluten_free=False)
+    preferences = UserPreferences(gluten_free=True)
+
+    bad_resp = _gemini_response(
+        [_veg_recipe("Tarte aux poireaux", ingredient_name="farine de blé")]
+    )
+    good_resp = _gemini_response(
+        [
+            _veg_recipe(
+                "Galette de blé noir et pâtes sans gluten",
+                ingredient_name="farine de riz",
+                tags=["sans gluten", "saison"],
+            )
+        ]
+    )
+
+    with patch("urllib.request.urlopen", side_effect=[bad_resp, good_resp]) as mock_urlopen:
+        planner = GeminiRecipePlanner(api_key="test-key", max_retries=2)
+        batch = planner.generate(constraints, preferences)
+
+    assert mock_urlopen.call_count == 2
+    first_prompt = _extract_prompt(mock_urlopen, 0)
+    assert "Régime STRICTEMENT sans gluten" in first_prompt
+    retry_prompt = _extract_prompt(mock_urlopen, 1)
+    assert "Recettes contenant du gluten détectées" in retry_prompt
+    assert batch.recipes[0].title == "Galette de blé noir et pâtes sans gluten"
+
+
+def test_gluten_free_guardrail_fails_after_max_retries_and_inactive_when_disabled() -> None:
+    constraints = MealConstraints(recipe_count=1, month=11, gluten_free=True)
+    preferences = UserPreferences()
+
+    bad_responses = [
+        _gemini_response([_veg_recipe("Couscous de légumes", ingredient_name="semoule")]),
+        _gemini_response([_veg_recipe("Wok de légumes", ingredient_name="sauce soja")]),
+    ]
+    with patch("urllib.request.urlopen", side_effect=bad_responses) as mock_urlopen:
+        planner = GeminiRecipePlanner(api_key="test-key", max_retries=1)
+        with pytest.raises(PlannerError, match="Recettes contenant du gluten détectées"):
+            planner.generate(constraints, preferences)
+    assert mock_urlopen.call_count == 2
+
+    # Désactivé : les ingrédients avec gluten sont acceptés normalement.
+    non_gf_constraints = MealConstraints(recipe_count=1, month=11, gluten_free=False)
+    pasta_resp = _gemini_response([_veg_recipe("Pâtes au pesto", ingredient_name="spaghetti")])
+    with patch("urllib.request.urlopen", return_value=pasta_resp) as mock_urlopen:
+        planner = GeminiRecipePlanner(api_key="test-key", max_retries=1)
+        batch = planner.generate(non_gf_constraints, UserPreferences(gluten_free=False))
+    assert mock_urlopen.call_count == 1
+    assert "Régime STRICTEMENT sans gluten" not in _extract_prompt(mock_urlopen, 0)
+    assert batch.recipes[0].title == "Pâtes au pesto"
+
+
+def test_banned_ingredients_and_dishes_match_plurals_accents_and_ligatures() -> None:
+    constraints = MealConstraints(recipe_count=1, month=11)
+    preferences = UserPreferences(
+        banned_ingredients=["poivron", "oeuf"],
+        banned_dishes=["creme brulee"],
+    )
+
+    plural_resp = _gemini_response(
+        [_veg_recipe("Poêlée colorée", ingredient_name="poivrons rouges")]
+    )
+    ligature_resp = _gemini_response(
+        [_veg_recipe("Omelette", ingredient_name="œufs frais")]
+    )
+    accented_dish_resp = _gemini_response(
+        [_veg_recipe("Crème brûlée salée", ingredient_name="lentilles corail")]
+    )
+    good_resp = _gemini_response(
+        [_veg_recipe("Dahl de lentilles", ingredient_name="lentilles corail")]
+    )
+
+    with patch(
+        "urllib.request.urlopen",
+        side_effect=[plural_resp, ligature_resp, accented_dish_resp, good_resp],
+    ) as mock_urlopen:
+        planner = GeminiRecipePlanner(api_key="test-key", max_retries=3)
+        batch = planner.generate(constraints, preferences)
+
+    assert mock_urlopen.call_count == 4
+    assert "Ingrédients bannis détectés" in _extract_prompt(mock_urlopen, 1)
+    assert "Ingrédients bannis détectés" in _extract_prompt(mock_urlopen, 2)
+    assert "Plats bannis détectés" in _extract_prompt(mock_urlopen, 3)
+    assert batch.recipes[0].title == "Dahl de lentilles"
+
+
+def test_vegetarian_guardrail_handles_plurals_and_avoids_pates_false_positive() -> None:
+    constraints = MealConstraints(recipe_count=1, month=11, vegetarian=True)
+    preferences = UserPreferences()
+
+    plural_fish = _gemini_response([_veg_recipe("Poêlée marine", ingredient_name="saumons fumés")])
+    plural_pate = _gemini_response([_veg_recipe("Assiette rustique", ingredient_name="pâtés en croûte")])
+    safe_pasta = _gemini_response([_veg_recipe("Pâtes au pesto", ingredient_name="pâtes complètes")])
+
+    with patch(
+        "urllib.request.urlopen",
+        side_effect=[plural_fish, plural_pate, safe_pasta],
+    ) as mock_urlopen:
+        planner = GeminiRecipePlanner(api_key="test-key", max_retries=2)
+        batch = planner.generate(constraints, preferences)
+
+    assert mock_urlopen.call_count == 3
+    assert "Recettes non-végétariennes détectées" in _extract_prompt(mock_urlopen, 1)
+    assert "Recettes non-végétariennes détectées" in _extract_prompt(mock_urlopen, 2)
+    assert batch.recipes[0].title == "Pâtes au pesto"
+
+
+def test_gluten_free_guardrail_handles_plurals_and_allows_curry_paste() -> None:
+    constraints = MealConstraints(recipe_count=1, month=11, gluten_free=True)
+    preferences = UserPreferences()
+
+    plural_bread = _gemini_response([_veg_recipe("Tartines", ingredient_name="baguettes tradition")])
+    plural_beer = _gemini_response([_veg_recipe("Mijoté", ingredient_name="bières blondes")])
+    safe_curry = _gemini_response([_veg_recipe("Curry thaï", ingredient_name="pâte de curry rouge")])
+
+    with patch(
+        "urllib.request.urlopen",
+        side_effect=[plural_bread, plural_beer, safe_curry],
+    ) as mock_urlopen:
+        planner = GeminiRecipePlanner(api_key="test-key", max_retries=2)
+        batch = planner.generate(constraints, preferences)
+
+    assert mock_urlopen.call_count == 3
+    assert "Recettes contenant du gluten détectées" in _extract_prompt(mock_urlopen, 1)
+    assert "Recettes contenant du gluten détectées" in _extract_prompt(mock_urlopen, 2)
+    assert batch.recipes[0].title == "Curry thaï"

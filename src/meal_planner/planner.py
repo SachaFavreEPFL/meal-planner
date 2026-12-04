@@ -11,12 +11,13 @@ import ssl
 import time
 import urllib.error
 import urllib.request
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from datetime import UTC, datetime
 from typing import Any
 
 from pydantic import ValidationError
 
+from meal_planner.aggregator import _fold_french_chars, _singularize_fr_token
 from meal_planner.contracts import MealConstraints, Recipe, RecipeBatch, UserPreferences
 
 _GEMINI_ENDPOINT_TEMPLATE = (
@@ -106,7 +107,6 @@ _NON_VEGETARIAN_TERMS: tuple[str, ...] = (
     "boudin",
     "andouille",
     "andouillette",
-    "pâté",
     "rillettes",
     "mortadelle",
     "salami",
@@ -200,16 +200,142 @@ _NON_VEGETARIAN_TERMS: tuple[str, ...] = (
     "sauce huitre",
 )
 
-# Frontières de mots pour éviter les faux positifs (ex. « poireau » vs « porc »).
-_NON_VEGETARIAN_PATTERN = re.compile(
-    r"\b(?:"
-    + "|".join(
-        re.escape(term)
-        for term in sorted(_NON_VEGETARIAN_TERMS, key=len, reverse=True)
+def _normalize_for_matching(text: str) -> str:
+    """Normalise un texte (casse, ligatures, accents, singulier/pluriel) pour la détection de termes."""
+    folded = _fold_french_chars(" ".join(text.split()).lower())
+    return re.sub(r"\w+", lambda m: _singularize_fr_token(m.group(0)), folded)
+
+
+def _build_terms_pattern(terms: Sequence[str]) -> re.Pattern[str] | None:
+    """Compile une regex sur termes normalisés avec frontières de mots."""
+    cleaned = [
+        normalized
+        for term in terms
+        if (normalized := _normalize_for_matching(term))
+    ]
+    if not cleaned:
+        return None
+    escaped = "|".join(
+        re.escape(term) for term in sorted(set(cleaned), key=len, reverse=True)
     )
-    + r")\b",
-    re.IGNORECASE,
+    return re.compile(rf"(?<!\w)(?:{escaped})(?!\w)")
+
+
+def _compile_required_terms_pattern(terms: Sequence[str]) -> re.Pattern[str]:
+    """Compile une regex non vide sur termes normalisés."""
+    pattern = _build_terms_pattern(terms)
+    if pattern is None:
+        raise ValueError("La liste de termes ne peut pas être vide.")
+    return pattern
+
+
+# Frontières de mots sur texte normalisé pour gérer accents, ligatures et pluriels
+# sans faux positifs (ex. « poireau » vs « porc »).
+_NON_VEGETARIAN_PATTERN: re.Pattern[str] = _compile_required_terms_pattern(_NON_VEGETARIAN_TERMS)
+# « pâté » / « pâtés » gardent l'accent aigu pour ne pas confondre avec « pâte(s) ».
+_NON_VEGETARIAN_ACCENTED_PATTERN = re.compile(r"(?<!\w)p[aâ]tés?(?!\w)", re.IGNORECASE)
+
+_GLUTEN_TERMS: tuple[str, ...] = (
+    # Céréales contenant du gluten
+    "blé",
+    "ble",
+    "froment",
+    "épeautre",
+    "epeautre",
+    "petit épeautre",
+    "petit epeautre",
+    "kamut",
+    "seigle",
+    "orge",
+    "malt",
+    "triticale",
+    "boulgour",
+    "bulgur",
+    "couscous",
+    "semoule",
+    "semoule de blé",
+    "semoule de ble",
+    "ébly",
+    "ebly",
+    "freekeh",
+    # Farines, pains, pâtes et panures classiques
+    "farine de blé",
+    "farine de ble",
+    "farine t45",
+    "farine t55",
+    "farine t65",
+    "farine t80",
+    "farine complète",
+    "farine complete",
+    "farine blanche",
+    "farine fluide",
+    "chapelure",
+    "panko",
+    "croûtons",
+    "croutons",
+    "pain",
+    "baguette",
+    "pain de mie",
+    "pain complet",
+    "pain pita",
+    "pita",
+    "naan",
+    "tortilla de blé",
+    "tortilla de ble",
+    "wrap",
+    "wraps",
+    "brioche",
+    "pâte feuilletée",
+    "pate feuilletee",
+    "pâte brisée",
+    "pate brisee",
+    "pâte sablée",
+    "pate sablee",
+    "pâte à pizza",
+    "pate a pizza",
+    "pâte à tarte",
+    "pate a tarte",
+    "spaghetti",
+    "spaghettis",
+    "penne",
+    "tagliatelle",
+    "tagliatelles",
+    "fusilli",
+    "macaroni",
+    "macaronis",
+    "lasagne",
+    "lasagnes",
+    "ravioli",
+    "raviolis",
+    "gnocchi",
+    "gnocchis",
+    "nouilles de blé",
+    "nouilles de ble",
+    "nouilles udon",
+    "udon",
+    "ramen",
+    "soba",
+    "orzo",
+    "coquillettes",
+    "farfalle",
+    "rigatoni",
+    "linguine",
+    "vermicelles de blé",
+    "vermicelles de ble",
+    # Protéines et condiments contenant du gluten
+    "seitan",
+    "sauce soja",
+    "bière",
+    "biere",
 )
+
+_GLUTEN_PATTERN: re.Pattern[str] = _compile_required_terms_pattern(_GLUTEN_TERMS)
+# « pâtes » reste vérifié au pluriel uniquement pour éviter de bloquer « pâte de curry/miso ».
+_GLUTEN_PASTA_PATTERN = re.compile(r"(?<!\w)pates(?!\w)")
+
+# Expressions explicitement sans gluten à ne pas rejeter comme faux positifs.
+_GLUTEN_FREE_EXEMPT_PATTERN = re.compile(r"\bsans\s+gluten\b", re.IGNORECASE)
+_BUCKWHEAT_PATTERN = re.compile(r"\bbl[eé]\s+noir\b", re.IGNORECASE)
 
 _RECIPE_BATCH_SCHEMA: dict[str, Any] = {
     "type": "OBJECT",
@@ -338,21 +464,38 @@ def _find_non_vegetarian_violations(recipes: list[Recipe]) -> list[str]:
             *recipe.protein_sources,
         ]
         for text in fields:
-            match = _NON_VEGETARIAN_PATTERN.search(text)
+            match = _NON_VEGETARIAN_ACCENTED_PATTERN.search(text) or _NON_VEGETARIAN_PATTERN.search(
+                _normalize_for_matching(text)
+            )
             if match:
                 violations.append(f"{recipe.title}: « {match.group(0)} » dans « {text} »")
     return violations
 
 
-def _build_terms_pattern(terms: list[str]) -> re.Pattern[str] | None:
-    """Compile une regex insensible à la casse avec frontières de mots pour une liste de termes."""
-    cleaned = [term.strip() for term in terms if term.strip()]
-    if not cleaned:
-        return None
-    escaped = "|".join(
-        re.escape(term) for term in sorted(cleaned, key=len, reverse=True)
-    )
-    return re.compile(rf"(?<!\w)(?:{escaped})(?!\w)", re.IGNORECASE)
+def _find_gluten_violations(recipes: list[Recipe]) -> list[str]:
+    """Retourne les mentions contenant du gluten détectées dans les recettes."""
+    violations: list[str] = []
+    for recipe in recipes:
+        fields: list[str] = [
+            recipe.title,
+            *(ingredient.name for ingredient in recipe.ingredients),
+            *recipe.tags,
+            *recipe.protein_sources,
+        ]
+        for text in fields:
+            if _GLUTEN_FREE_EXEMPT_PATTERN.search(text):
+                continue
+            cleaned = _BUCKWHEAT_PATTERN.sub("", text).strip()
+            folded = _fold_french_chars(" ".join(cleaned.split()).lower())
+            if folded == "farine":
+                violations.append(f"{recipe.title}: « farine » (non précisée sans gluten)")
+                continue
+            match = _GLUTEN_PASTA_PATTERN.search(folded) or _GLUTEN_PATTERN.search(
+                _normalize_for_matching(cleaned)
+            )
+            if match:
+                violations.append(f"{recipe.title}: « {match.group(0)} » dans « {text} »")
+    return violations
 
 
 def _find_banned_ingredient_violations(
@@ -366,7 +509,7 @@ def _find_banned_ingredient_violations(
     violations: list[str] = []
     for recipe in recipes:
         for ingredient in recipe.ingredients:
-            match = pattern.search(ingredient.name)
+            match = pattern.search(_normalize_for_matching(ingredient.name))
             if match:
                 violations.append(
                     f"{recipe.title}: ingrédient banni « {match.group(0)} » dans « {ingredient.name} »"
@@ -385,7 +528,7 @@ def _find_banned_dish_violations(
     violations: list[str] = []
     for recipe in recipes:
         for text in (recipe.title, *recipe.tags):
-            match = pattern.search(text)
+            match = pattern.search(_normalize_for_matching(text))
             if match:
                 violations.append(
                     f"{recipe.title}: plat banni « {match.group(0)} » dans « {text} »"
@@ -417,6 +560,7 @@ def _build_prompt(
     month_name = _FRENCH_MONTHS.get(constraints.month, str(constraints.month))
     region = constraints.region or preferences.region
     is_vegetarian = constraints.vegetarian or preferences.vegetarian
+    is_gluten_free = constraints.gluten_free or preferences.gluten_free
 
     lines: list[str] = [
         f"Génère un lot de {constraints.recipe_count} recettes de saison en français.",
@@ -430,6 +574,14 @@ def _build_prompt(
         lines.append(
             "- Régime STRICTEMENT végétarien : aucune viande, volaille, charcuterie, "
             "poisson, fruit de mer, bouillon carné ou gélatine animale."
+        )
+
+    if is_gluten_free:
+        lines.append(
+            "- Régime STRICTEMENT sans gluten : aucun blé, froment, épeautre, kamut, "
+            "seigle, orge, malt, seitan, couscous, boulgour, pâtes/pain/farine de blé, "
+            "chapelure ou sauce soja classique (privilégier riz, quinoa, sarrasin, maïs, "
+            "pommes de terre, légumineuses, tamari ou mention explicite « sans gluten »)."
         )
 
     lines.append("- Varie explicitement les sources de protéines sur le lot.")
@@ -624,6 +776,7 @@ class GeminiRecipePlanner:
         constraints: MealConstraints,
         *,
         vegetarian: bool = False,
+        gluten_free: bool = False,
         preferences: UserPreferences | None = None,
     ) -> RecipeBatch:
         candidates = response_data.get("candidates")
@@ -676,6 +829,13 @@ class GeminiRecipePlanner:
             if non_veg:
                 errors.append(
                     "Recettes non-végétariennes détectées : " + "; ".join(non_veg)
+                )
+
+        if gluten_free or constraints.gluten_free or (preferences is not None and preferences.gluten_free):
+            gluten_violations = _find_gluten_violations(batch.recipes)
+            if gluten_violations:
+                errors.append(
+                    "Recettes contenant du gluten détectées : " + "; ".join(gluten_violations)
                 )
 
         if preferences is not None:
@@ -738,6 +898,7 @@ class GeminiRecipePlanner:
                     response_data,
                     constraints,
                     vegetarian=constraints.vegetarian or preferences.vegetarian,
+                    gluten_free=constraints.gluten_free or preferences.gluten_free,
                     preferences=preferences,
                 )
             except (json.JSONDecodeError, ValidationError, ValueError) as exc:
