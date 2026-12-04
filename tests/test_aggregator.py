@@ -218,3 +218,97 @@ def test_sorts_by_custom_aisle_order_then_alphabetical() -> None:
         ("fruits_legumes", "courgette"),
         ("boulangerie", "pain"),
     ]
+
+
+def test_normalize_ingredient_name_ligatures_and_accents() -> None:
+    assert normalize_ingredient_name("œufs") == "oeuf"
+    assert normalize_ingredient_name("Oeufs") == "oeuf"
+    assert normalize_ingredient_name("Œuf") == "oeuf"
+    assert normalize_ingredient_name("cæsar") == "caesar"
+    assert normalize_ingredient_name("Caesar") == "caesar"
+    assert normalize_ingredient_name("Épinards") == "epinard"
+    assert normalize_ingredient_name("epinards") == "epinard"
+    assert normalize_ingredient_name("maïs") == "mais"
+    assert normalize_ingredient_name("mais") == "mais"
+
+
+def test_merges_ligatures_and_keeps_clean_display_name() -> None:
+    batch = _make_batch(
+        [
+            _make_recipe(
+                "Omelette",
+                [
+                    Ingredient(name="oeufs", quantity=3, unit="piece", aisle="frais"),
+                    Ingredient(name="sauce caesar", quantity=100, unit="ml", aisle="epicerie_salee"),
+                ],
+            ),
+            _make_recipe(
+                "Quiche",
+                [
+                    Ingredient(name="œufs", quantity=2, unit="piece", aisle="frais"),
+                    Ingredient(name="sauce cæsar", quantity=50, unit="ml", aisle="epicerie_salee"),
+                ],
+            ),
+        ]
+    )
+    aggregator = DeterministicShoppingAggregator()
+    result = aggregator.build_shopping_list(batch, UserPreferences())
+
+    assert result.items == [
+        ShoppingItem(name="œufs", quantity=5.0, unit="piece", aisle="frais"),
+        ShoppingItem(name="sauce cæsar", quantity=15.0, unit="cl", aisle="epicerie_salee"),
+    ]
+
+
+def test_merges_accented_and_unaccented_ingredients_keeping_accents() -> None:
+    batch = _make_batch(
+        [
+            _make_recipe(
+                "Poêlée",
+                [
+                    Ingredient(name="epinards", quantity=200, unit="g", aisle="fruits_legumes"),
+                    Ingredient(name="mais", quantity=150, unit="g", aisle="epicerie_salee"),
+                    Ingredient(name="creme fraiche", quantity=10, unit="cl", aisle="frais"),
+                ],
+            ),
+            _make_recipe(
+                "Salade",
+                [
+                    Ingredient(name="épinards", quantity=100, unit="g", aisle="fruits_legumes"),
+                    Ingredient(name="maïs", quantity=100, unit="g", aisle="epicerie_salee"),
+                    Ingredient(name="crème fraîche", quantity=15, unit="cl", aisle="frais"),
+                ],
+            ),
+        ]
+    )
+    aggregator = DeterministicShoppingAggregator()
+    result = aggregator.build_shopping_list(batch, UserPreferences())
+
+    assert result.items == [
+        ShoppingItem(name="épinards", quantity=300.0, unit="g", aisle="fruits_legumes"),
+        ShoppingItem(name="crème fraîche", quantity=25.0, unit="cl", aisle="frais"),
+        ShoppingItem(name="maïs", quantity=250.0, unit="g", aisle="epicerie_salee"),
+    ]
+
+
+def test_excludes_leftovers_insensitive_to_ligatures_and_accents() -> None:
+    batch = _make_batch(
+        [
+            _make_recipe(
+                "Quiche verte",
+                [
+                    Ingredient(name="œufs", quantity=4, unit="piece", aisle="frais"),
+                    Ingredient(name="épinards", quantity=250, unit="g", aisle="fruits_legumes"),
+                    Ingredient(name="mais", quantity=150, unit="g", aisle="epicerie_salee"),
+                    Ingredient(name="tofu", quantity=200, unit="g", aisle="frais"),
+                ],
+            ),
+        ],
+        leftovers=["oeufs", "epinards", "maïs"],
+    )
+    aggregator = DeterministicShoppingAggregator()
+    result = aggregator.build_shopping_list(batch, UserPreferences())
+
+    assert result.items == [
+        ShoppingItem(name="tofu", quantity=200.0, unit="g", aisle="frais"),
+    ]

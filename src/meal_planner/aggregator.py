@@ -1,6 +1,7 @@
 """Agrégateur déterministe de liste de courses à partir d'un lot de recettes."""
 
 import math
+import unicodedata
 from collections import defaultdict
 
 from meal_planner.contracts import (
@@ -36,7 +37,6 @@ _INVARIABLE_TOKENS: frozenset[str] = frozenset(
         "houmous",
         "jus",
         "mais",
-        "maïs",
         "noix",
         "panais",
         "persil",
@@ -61,13 +61,21 @@ def _singularize_fr_token(token: str) -> str:
     return token
 
 
+def _fold_french_chars(text: str) -> str:
+    """Unifie les ligatures françaises (œ/æ) et supprime les diacritiques Unicode (NFD)."""
+    unligatured = text.replace("œ", "oe").replace("æ", "ae")
+    decomposed = unicodedata.normalize("NFD", unligatured)
+    return "".join(char for char in decomposed if unicodedata.category(char) != "Mn")
+
+
 def normalize_ingredient_name(name: str) -> str:
     """Normalise un nom d'ingrédient pour le regroupement et la détection des restes.
 
-    Applique : suppression des espaces superflus, mise en minuscules et
-    tolérance simple singulier/pluriel en français sur chaque mot.
+    Applique : suppression des espaces superflus, mise en minuscules, unification
+    des ligatures (œ/æ), suppression des accents (NFD) et tolérance simple
+    singulier/pluriel en français sur chaque mot.
     """
-    cleaned = " ".join(name.split()).lower()
+    cleaned = _fold_french_chars(" ".join(name.split()).lower())
     if not cleaned:
         return ""
     tokens = [_singularize_fr_token(token) for token in cleaned.split(" ")]
@@ -112,8 +120,16 @@ def _format_quantity_and_unit(total_base: float, dimension: str) -> tuple[float,
 
 
 def _pick_display_name(variants: list[str]) -> str:
-    """Choisit le nom d'affichage canonique parmi les variantes rencontrées (préfère le plus court)."""
-    return min(variants, key=lambda item: (len(item), item))
+    """Choisit le nom d'affichage canonique parmi les variantes rencontrées.
+
+    Privilégie la forme la plus courte (typiquement le singulier), puis à longueur
+    égale une orthographe accentuée/ligaturée plutôt que la variante ASCII.
+    """
+    normalized_variants = [unicodedata.normalize("NFC", item) for item in variants]
+    return min(
+        normalized_variants,
+        key=lambda item: (len(item), item.isascii(), item),
+    )
 
 
 def _pick_aisle(aisles: list[Aisle]) -> Aisle:
@@ -128,7 +144,8 @@ class DeterministicShoppingAggregator:
     """Agrégateur de courses 100 % déterministe implémentant ``ShoppingAggregator``.
 
     Règles métier :
-    - Normalisation des noms d'ingrédients (espaces, casse, singulier/pluriel français simple).
+    - Normalisation des noms d'ingrédients (espaces, casse, ligatures, accents,
+      singulier/pluriel français simple).
     - Conversions exactes uniquement au sein des dimensions masse (``g``/``kg``)
       et volume (``ml``/``cl``/``l``).
     - Conservation de lignes distinctes si un même ingrédient apparaît avec des unités
@@ -186,6 +203,7 @@ class DeterministicShoppingAggregator:
             key=lambda item: (
                 aisle_rank.get(item.aisle, fallback_rank),
                 item.aisle,
+                normalize_ingredient_name(item.name),
                 item.name,
             )
         )

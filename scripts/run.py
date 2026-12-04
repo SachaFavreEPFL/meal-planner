@@ -8,7 +8,7 @@ import logging
 import os
 import sys
 from collections.abc import Callable
-from datetime import datetime
+from datetime import UTC, datetime
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -23,6 +23,9 @@ from meal_planner.aggregator import DeterministicShoppingAggregator  # noqa: E40
 from meal_planner.contracts import (  # noqa: E402
     BatchNotifier,
     MealConstraints,
+    Recipe,
+    RecipeBatch,
+    RecipePlanner,
     UserPreferences,
 )
 from meal_planner.notifier import (  # noqa: E402
@@ -136,6 +139,120 @@ def _apply_preference_updates(
     )
     prefs_store.save(updated)
     return updated
+
+
+def _format_quantity(quantity: float) -> str:
+    """Formate une quantité numérique sans `.0` superflu."""
+    return str(int(quantity)) if quantity.is_integer() else f"{quantity:g}"
+
+
+def _merge_recent_titles(
+    history_titles: list[str],
+    accepted: list[Recipe],
+    rejected_titles: list[str],
+) -> list[str]:
+    """Fusionne historique, plats retenus et refusés sans doublons en conservant l'ordre."""
+    merged: list[str] = []
+    seen: set[str] = set()
+    candidates = [*history_titles, *(recipe.title for recipe in accepted), *rejected_titles]
+    for title in candidates:
+        cleaned = " ".join(title.split())
+        key = cleaned.lower()
+        if key and key not in seen:
+            seen.add(key)
+            merged.append(cleaned)
+    return merged
+
+
+def _select_recipes_interactively(
+    *,
+    constraints: MealConstraints,
+    prefs: UserPreferences,
+    prefs_store: JsonPreferencesStore,
+    history_store: JsonHistoryStore,
+    planner: RecipePlanner,
+    input_fn: Callable[[str], str],
+) -> tuple[RecipeBatch, UserPreferences] | None:
+    """Valide les recettes plat par plat jusqu'au quota cible ; retourne None si annulé."""
+    target_count = constraints.recipe_count
+    accepted: list[Recipe] = []
+    rejected_titles: list[str] = []
+    current_prefs = prefs
+
+    print("=== Meal Planner — Validation des recettes ===")
+    while len(accepted) < target_count:
+        remaining = target_count - len(accepted)
+        batch_constraints = constraints.model_copy(update={"recipe_count": remaining})
+        recent_titles = _merge_recent_titles(
+            history_store.recent_titles(),
+            accepted,
+            rejected_titles,
+        )
+        LOGGER.info("Génération de %d recette(s) candidate(s)...", remaining)
+        candidate_batch = planner.generate(
+            batch_constraints,
+            current_prefs,
+            recent_titles=recent_titles,
+        )
+        if not candidate_batch.recipes:
+            raise PlannerError("Le générateur n'a retourné aucune recette.")
+
+        for recipe in candidate_batch.recipes:
+            if len(accepted) >= target_count:
+                break
+            print(
+                f"[{len(accepted)}/{target_count} retenus] "
+                f"{recipe.title} ({recipe.prep_minutes} min)"
+            )
+            while True:
+                choice = (
+                    input_fn(
+                        "Action [Entrée/o=garder, n=refuser, b=bannir, d=détails, q=quitter] : "
+                    )
+                    .strip()
+                    .lower()
+                )
+                if choice in ("", "o"):
+                    accepted.append(recipe)
+                    break
+                if choice == "n":
+                    rejected_titles.append(recipe.title)
+                    break
+                if choice == "b":
+                    rejected_titles.append(recipe.title)
+                    normalized_dish = " ".join(recipe.title.split()).lower()
+                    updated_banned = (
+                        [*current_prefs.banned_dishes, normalized_dish]
+                        if normalized_dish and normalized_dish not in current_prefs.banned_dishes
+                        else list(current_prefs.banned_dishes)
+                    )
+                    current_prefs = current_prefs.model_copy(
+                        update={"banned_dishes": updated_banned}
+                    )
+                    prefs_store.save(current_prefs)
+                    print(f"Plat banni définitivement : {recipe.title}")
+                    break
+                if choice == "d":
+                    print(f"Ingrédients ({recipe.servings} portions) :")
+                    for ingredient in recipe.ingredients:
+                        qty = _format_quantity(ingredient.quantity)
+                        print(f"  - {ingredient.name} : {qty} {ingredient.unit}")
+                    continue
+                if choice == "q":
+                    print("Sélection annulée. Aucun message envoyé.")
+                    return None
+                print(
+                    "Saisie invalide. Touches valides : Entrée/o (garder), n (refuser), "
+                    "b (bannir), d (détails), q (quitter).",
+                    file=sys.stderr,
+                )
+
+    final_batch = RecipeBatch(
+        generated_at=datetime.now(UTC),
+        constraints=constraints,
+        recipes=accepted,
+    )
+    return final_batch, current_prefs
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -282,14 +399,27 @@ def main(
     )
 
     resolved_planner = planner or GeminiRecipePlanner(api_key=api_key)
-    LOGGER.info("Génération de %d recettes en cours...", constraints.recipe_count)
 
     try:
-        batch = resolved_planner.generate(
-            constraints,
-            prefs,
-            recent_titles=resolved_history_store.recent_titles(),
-        )
+        if interactive:
+            selection = _select_recipes_interactively(
+                constraints=constraints,
+                prefs=prefs,
+                prefs_store=resolved_prefs_store,
+                history_store=resolved_history_store,
+                planner=resolved_planner,
+                input_fn=input_fn,
+            )
+            if selection is None:
+                return 0
+            batch, prefs = selection
+        else:
+            LOGGER.info("Génération de %d recettes en cours...", constraints.recipe_count)
+            batch = resolved_planner.generate(
+                constraints,
+                prefs,
+                recent_titles=resolved_history_store.recent_titles(),
+            )
     except PlannerError as exc:
         print(f"Échec de génération des recettes : {exc}", file=sys.stderr)
         return 1

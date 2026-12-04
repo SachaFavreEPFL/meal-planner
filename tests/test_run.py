@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -206,3 +207,312 @@ def test_main_missing_telegram_credentials_does_not_persist_history(
     assert exit_code == 1
     assert "TELEGRAM_BOT_TOKEN" in capsys.readouterr().err
     assert history_store.recent_titles() == []
+
+
+def _make_recipe(
+    title: str,
+    *,
+    prep_minutes: int = 20,
+    servings: int = 2,
+    ingredients: list[Ingredient] | None = None,
+) -> Recipe:
+    return Recipe(
+        title=title,
+        prep_minutes=prep_minutes,
+        servings=servings,
+        ingredients=ingredients
+        or [
+            Ingredient(
+                name="lentilles corail",
+                quantity=200,
+                unit="g",
+                aisle="epicerie_salee",
+            )
+        ],
+        steps=["Cuire les ingrédients."],
+        protein_sources=["lentilles"],
+    )
+
+
+class _ScriptedPlanner:
+    """Planificateur factice retournant des lots successifs et enregistrant chaque appel."""
+
+    def __init__(self, batches: list[list[Recipe]]) -> None:
+        self._batches = list(batches)
+        self.calls: list[tuple[MealConstraints, UserPreferences, list[str] | None]] = []
+
+    def generate(
+        self,
+        constraints: MealConstraints,
+        preferences: UserPreferences,
+        *,
+        recent_titles: list[str] | None = None,
+    ) -> RecipeBatch:
+        self.calls.append(
+            (constraints, preferences, list(recent_titles) if recent_titles is not None else None)
+        )
+        assert self._batches, "Aucun lot factice restant pour generate()"
+        recipes = self._batches.pop(0)
+        return RecipeBatch(
+            generated_at=datetime.now(UTC),
+            constraints=constraints,
+            recipes=recipes,
+        )
+
+
+class _RecordingNotifier:
+    """Notifieur factice enregistrant les lots et listes de courses envoyés."""
+
+    def __init__(self) -> None:
+        self.batches: list[RecipeBatch] = []
+        self.shopping_lists: list[ShoppingList] = []
+
+    def send_recipes(self, batch: RecipeBatch) -> None:
+        self.batches.append(batch)
+
+    def send_shopping_list(self, shopping_list: ShoppingList) -> None:
+        self.shopping_lists.append(shopping_list)
+
+    def send_nutrition_summary(self, summary: NutritionSummary) -> None:
+        return None
+
+
+def _make_input_fn(answers: list[str]) -> Callable[[str], str]:
+    """Retourne un input_fn déterministe qui consomme les réponses fournies."""
+    iterator = iter(answers)
+
+    def _input(_prompt: str) -> str:
+        return next(iterator)
+
+    return _input
+
+
+def test_interactive_accepts_recipes_with_enter_and_o(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("GEMINI_API_KEY", "already-set")
+    monkeypatch.setattr(cli_run.sys.stdin, "isatty", lambda: True)
+    prefs_store = JsonPreferencesStore(tmp_path / "preferences.json")
+    history_store = JsonHistoryStore(tmp_path / "history.json")
+    planner = _ScriptedPlanner(
+        [[_make_recipe("Curry de pois chiches"), _make_recipe("Gratin de courgettes")]]
+    )
+    notifier = _RecordingNotifier()
+
+    exit_code = cli_run.main(
+        ["--count", "2", "--servings", "2", "--max-prep", "30", "--use", ""],
+        env_path=tmp_path / ".env",
+        prefs_store=prefs_store,
+        history_store=history_store,
+        planner=planner,  # type: ignore[arg-type]
+        notifier=notifier,
+        input_fn=_make_input_fn(["", "o", ""]),
+    )
+
+    assert exit_code == 0
+    assert len(planner.calls) == 1
+    assert len(notifier.batches) == 1
+    assert [r.title for r in notifier.batches[0].recipes] == [
+        "Curry de pois chiches",
+        "Gratin de courgettes",
+    ]
+    assert len(notifier.shopping_lists) == 1
+    assert history_store.recent_titles() == [
+        "curry de pois chiches",
+        "gratin de courgettes",
+    ]
+
+
+def test_interactive_reject_with_n_regenerates_and_sends_only_accepted(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("GEMINI_API_KEY", "already-set")
+    monkeypatch.setattr(cli_run.sys.stdin, "isatty", lambda: True)
+    prefs_store = JsonPreferencesStore(tmp_path / "preferences.json")
+    history_store = JsonHistoryStore(tmp_path / "history.json")
+    planner = _ScriptedPlanner(
+        [
+            [_make_recipe("Plat retenu 1"), _make_recipe("Plat refusé")],
+            [_make_recipe("Plat retenu 2")],
+        ]
+    )
+    notifier = _RecordingNotifier()
+
+    exit_code = cli_run.main(
+        ["--count", "2", "--servings", "2", "--max-prep", "30", "--use", ""],
+        env_path=tmp_path / ".env",
+        prefs_store=prefs_store,
+        history_store=history_store,
+        planner=planner,  # type: ignore[arg-type]
+        notifier=notifier,
+        input_fn=_make_input_fn(["o", "n", "", ""]),
+    )
+
+    assert exit_code == 0
+    assert len(planner.calls) == 2
+    # Le second tirage ne demande que le plat manquant et exclut le plat retenu et le plat refusé.
+    second_constraints, _second_prefs, second_recent = planner.calls[1]
+    assert second_constraints.recipe_count == 1
+    assert second_recent is not None
+    assert "Plat retenu 1" in second_recent
+    assert "Plat refusé" in second_recent
+
+    assert len(notifier.batches) == 1
+    assert [r.title for r in notifier.batches[0].recipes] == [
+        "Plat retenu 1",
+        "Plat retenu 2",
+    ]
+    assert history_store.recent_titles() == ["plat retenu 1", "plat retenu 2"]
+    assert prefs_store.load().banned_dishes == []
+
+
+def test_interactive_ban_with_b_persists_banned_dish_and_updates_next_draw(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("GEMINI_API_KEY", "already-set")
+    monkeypatch.setattr(cli_run.sys.stdin, "isatty", lambda: True)
+    prefs_store = JsonPreferencesStore(tmp_path / "preferences.json")
+    prefs_store.save(UserPreferences(banned_ingredients=["coriandre"]))
+    history_store = JsonHistoryStore(tmp_path / "history.json")
+    planner = _ScriptedPlanner(
+        [
+            [_make_recipe("Soupe à l'oignon")],
+            [_make_recipe("Risotto aux champignons")],
+        ]
+    )
+    notifier = _RecordingNotifier()
+
+    exit_code = cli_run.main(
+        ["--count", "1", "--servings", "2", "--max-prep", "30", "--use", ""],
+        env_path=tmp_path / ".env",
+        prefs_store=prefs_store,
+        history_store=history_store,
+        planner=planner,  # type: ignore[arg-type]
+        notifier=notifier,
+        input_fn=_make_input_fn(["b", "o", ""]),
+    )
+
+    assert exit_code == 0
+    assert len(planner.calls) == 2
+    saved_prefs = prefs_store.load()
+    assert saved_prefs.banned_dishes == ["soupe à l'oignon"]
+    assert saved_prefs.banned_ingredients == ["coriandre"]
+
+    _second_constraints, second_prefs, second_recent = planner.calls[1]
+    assert "soupe à l'oignon" in second_prefs.banned_dishes
+    assert second_prefs.banned_ingredients == ["coriandre"]
+    assert second_recent is not None
+    assert "Soupe à l'oignon" in second_recent
+
+    assert len(notifier.batches) == 1
+    assert [r.title for r in notifier.batches[0].recipes] == ["Risotto aux champignons"]
+    assert history_store.recent_titles() == ["risotto aux champignons"]
+
+
+def test_interactive_details_with_d_prints_ingredients_and_reprompts_same_recipe(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.setenv("GEMINI_API_KEY", "already-set")
+    monkeypatch.setattr(cli_run.sys.stdin, "isatty", lambda: True)
+    prefs_store = JsonPreferencesStore(tmp_path / "preferences.json")
+    history_store = JsonHistoryStore(tmp_path / "history.json")
+    recipe = _make_recipe(
+        "Quiche aux poireaux",
+        ingredients=[
+            Ingredient(name="poireaux", quantity=2, unit="piece", aisle="fruits_legumes"),
+            Ingredient(name="crème fraîche", quantity=20, unit="cl", aisle="frais"),
+        ],
+    )
+    planner = _ScriptedPlanner([[recipe]])
+    notifier = _RecordingNotifier()
+
+    exit_code = cli_run.main(
+        ["--count", "1", "--servings", "2", "--max-prep", "30", "--use", ""],
+        env_path=tmp_path / ".env",
+        prefs_store=prefs_store,
+        history_store=history_store,
+        planner=planner,  # type: ignore[arg-type]
+        notifier=notifier,
+        input_fn=_make_input_fn(["d", "o", ""]),
+    )
+
+    assert exit_code == 0
+    stdout = capsys.readouterr().out
+    assert "Ingrédients (2 portions)" in stdout
+    assert "poireaux : 2 piece" in stdout
+    assert "crème fraîche : 20 cl" in stdout
+    assert len(planner.calls) == 1
+    assert [r.title for r in notifier.batches[0].recipes] == ["Quiche aux poireaux"]
+
+
+def test_interactive_quit_with_q_cancels_without_sending_or_saving_history(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("GEMINI_API_KEY", "already-set")
+    monkeypatch.setattr(cli_run.sys.stdin, "isatty", lambda: True)
+    prefs_store = JsonPreferencesStore(tmp_path / "preferences.json")
+    history_store = JsonHistoryStore(tmp_path / "history.json")
+    planner = _ScriptedPlanner(
+        [[_make_recipe("Plat 1"), _make_recipe("Plat 2")]]
+    )
+    notifier = _RecordingNotifier()
+
+    exit_code = cli_run.main(
+        ["--count", "2", "--servings", "2", "--max-prep", "30", "--use", ""],
+        env_path=tmp_path / ".env",
+        prefs_store=prefs_store,
+        history_store=history_store,
+        planner=planner,  # type: ignore[arg-type]
+        notifier=notifier,
+        input_fn=_make_input_fn(["o", "q"]),
+    )
+
+    assert exit_code == 0
+    assert notifier.batches == []
+    assert notifier.shopping_lists == []
+    assert history_store.recent_titles() == []
+
+
+def test_non_interactive_skips_recipe_validation_loop_even_on_tty(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("GEMINI_API_KEY", "already-set")
+    monkeypatch.setattr(cli_run.sys.stdin, "isatty", lambda: True)
+    prefs_store = JsonPreferencesStore(tmp_path / "preferences.json")
+    history_store = JsonHistoryStore(tmp_path / "history.json")
+    planner = _ScriptedPlanner(
+        [[_make_recipe("Chili sin carne"), _make_recipe("Tarte aux épinards")]]
+    )
+    notifier = _RecordingNotifier()
+
+    def _forbidden_input(_prompt: str) -> str:
+        raise AssertionError("input_fn ne doit pas être appelé en mode --non-interactive")
+
+    exit_code = cli_run.main(
+        ["--non-interactive", "--count", "2"],
+        env_path=tmp_path / ".env",
+        prefs_store=prefs_store,
+        history_store=history_store,
+        planner=planner,  # type: ignore[arg-type]
+        notifier=notifier,
+        input_fn=_forbidden_input,
+    )
+
+    assert exit_code == 0
+    assert len(planner.calls) == 1
+    assert len(notifier.batches) == 1
+    assert [r.title for r in notifier.batches[0].recipes] == [
+        "Chili sin carne",
+        "Tarte aux épinards",
+    ]
+    assert history_store.recent_titles() == [
+        "chili sin carne",
+        "tarte aux épinards",
+    ]
