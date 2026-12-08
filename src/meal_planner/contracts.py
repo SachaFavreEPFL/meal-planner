@@ -13,6 +13,7 @@ Aisle = Literal[
     "boulangerie",
     "surgeles",
     "boissons",
+    "hygiene_maison",
     "autre",
 ]
 
@@ -24,6 +25,7 @@ DEFAULT_AISLE_ORDER: tuple[Aisle, ...] = (
     "epicerie_sucree",
     "surgeles",
     "boissons",
+    "hygiene_maison",
     "autre",
 )
 
@@ -35,6 +37,7 @@ AISLE_DISPLAY_LABELS: dict[Aisle, str] = {
     "epicerie_sucree": "Épicerie sucrée",
     "surgeles": "Surgelés",
     "boissons": "Boissons",
+    "hygiene_maison": "Hygiène & Maison",
     "autre": "Autre",
 }
 
@@ -152,6 +155,22 @@ class MealConstraints(BaseModel):
         return _normalize_text_list(value)
 
 
+class RecurringItem(BaseModel):
+    """Article récurrent (permanent ou occasionnel) à inclure dans les courses."""
+
+    model_config = ConfigDict(frozen=True)
+
+    name: str
+    quantity: float = Field(default=1.0, gt=0)
+    unit: Unit = "piece"
+    aisle: Aisle = "autre"
+
+    @field_validator("name", mode="before")
+    @classmethod
+    def _normalize_name(cls, value: Any) -> str:
+        return _require_non_empty_str(value).lower()
+
+
 class UserPreferences(BaseModel):
     """Préférences durables et exclusions alimentaires de l'utilisateur."""
 
@@ -167,6 +186,8 @@ class UserPreferences(BaseModel):
     banned_dishes: list[str] = Field(default_factory=list)
     favorite_dishes: list[str] = Field(default_factory=list)
     aisle_order: list[Aisle] = Field(default_factory=lambda: list(DEFAULT_AISLE_ORDER))
+    permanent_items: list[RecurringItem] = Field(default_factory=list)
+    occasional_items: list[RecurringItem] = Field(default_factory=list)
     profile_markdown: str = Field(default="", exclude=True)
 
     @field_validator("region", mode="before")
@@ -300,6 +321,8 @@ class ShoppingAggregator(Protocol):
         self,
         batch: RecipeBatch,
         preferences: UserPreferences,
+        *,
+        extra_items: list[RecurringItem] | None = None,
     ) -> ShoppingList: ...
 
 

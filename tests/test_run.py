@@ -14,6 +14,8 @@ from meal_planner.contracts import (
     NutritionSummary,
     Recipe,
     RecipeBatch,
+    RecurringItem,
+    ShoppingItem,
     ShoppingList,
     UserPreferences,
 )
@@ -678,3 +680,237 @@ def test_main_returns_error_code_on_corrupted_history_json(
 
     assert exit_code == 1
     assert "fichier d'historique" in capsys.readouterr().err
+
+
+def test_interactive_occasional_items_prompts_yes_no_default_and_reprompts_on_invalid(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.setenv("GEMINI_API_KEY", "already-set")
+    monkeypatch.setattr(cli_run.sys.stdin, "isatty", lambda: True)
+    prefs_store = JsonPreferencesStore(tmp_path / "preferences.json")
+    prefs_store.save(
+        UserPreferences(
+            permanent_items=[
+                RecurringItem(name="fromage blanc", quantity=1, unit="kg", aisle="frais"),
+            ],
+            occasional_items=[
+                RecurringItem(name="dentifrice", quantity=1, unit="piece", aisle="hygiene_maison"),
+                RecurringItem(name="savon", quantity=2, unit="piece", aisle="hygiene_maison"),
+                RecurringItem(name="papier toilette", quantity=1, unit="piece", aisle="hygiene_maison"),
+                RecurringItem(name="liquide vaisselle", quantity=1, unit="l", aisle="hygiene_maison"),
+                RecurringItem(name="lessive", quantity=1, unit="l", aisle="hygiene_maison"),
+                RecurringItem(name="éponges", quantity=1, unit="piece", aisle="hygiene_maison"),
+                RecurringItem(name="sacs poubelle", quantity=1, unit="piece", aisle="hygiene_maison"),
+            ],
+        )
+    )
+    history_store = JsonHistoryStore(tmp_path / "history.json")
+    planner = _ScriptedPlanner([[_make_recipe("Dahl de lentilles")]])
+    notifier = _RecordingNotifier()
+
+    prompts_seen: list[str] = []
+    answers = iter(
+        [
+            "o",  # valider la recette
+            "peut-etre",  # saisie invalide sur dentifrice -> réinvite
+            "o",  # dentifrice -> oui
+            "OUI",  # savon -> oui
+            "y",  # papier toilette -> oui
+            "Yes",  # liquide vaisselle -> oui
+            "",  # lessive -> défaut Non
+            "n",  # éponges -> non
+            "NON",  # sacs poubelle -> non
+            "",  # Appuyez sur Entrée pour quitter
+        ]
+    )
+
+    def _recording_input(prompt: str) -> str:
+        prompts_seen.append(prompt)
+        return next(answers)
+
+    exit_code = cli_run.main(
+        ["--count", "1", "--servings", "2", "--max-prep", "30", "--use", ""],
+        env_path=tmp_path / ".env",
+        prefs_store=prefs_store,
+        history_store=history_store,
+        planner=planner,  # type: ignore[arg-type]
+        notifier=notifier,
+        input_fn=_recording_input,
+    )
+
+    assert exit_code == 0
+    captured = capsys.readouterr()
+    assert "=== Meal Planner — Articles occasionnels ===" in captured.out
+    assert captured.err.strip() != ""
+    assert any(
+        'dentifrice' in prompt and "Hygiène & Maison" in prompt and "[o/N]" in prompt
+        for prompt in prompts_seen
+    )
+
+    assert len(notifier.shopping_lists) == 1
+    item_names = {item.name for item in notifier.shopping_lists[0].items}
+    assert {
+        "lentilles corail",
+        "fromage blanc",
+        "dentifrice",
+        "savon",
+        "papier toilette",
+        "liquide vaisselle",
+    } <= item_names
+    assert "lessive" not in item_names
+    assert "éponges" not in item_names
+    assert "sacs poubelle" not in item_names
+
+
+def test_non_interactive_without_include_occasional_adds_permanent_items_only(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("GEMINI_API_KEY", "already-set")
+    monkeypatch.setattr(cli_run.sys.stdin, "isatty", lambda: True)
+    prefs_store = JsonPreferencesStore(tmp_path / "preferences.json")
+    prefs_store.save(
+        UserPreferences(
+            permanent_items=[
+                RecurringItem(name="oeufs", quantity=6, unit="piece", aisle="frais"),
+            ],
+            occasional_items=[
+                RecurringItem(name="dentifrice", quantity=1, unit="piece", aisle="hygiene_maison"),
+            ],
+        )
+    )
+    history_store = JsonHistoryStore(tmp_path / "history.json")
+    planner = _ScriptedPlanner([[_make_recipe("Dahl de lentilles")]])
+    notifier = _RecordingNotifier()
+
+    def _forbidden_input(_prompt: str) -> str:
+        raise AssertionError("input_fn ne doit pas être appelé en mode --non-interactive")
+
+    exit_code = cli_run.main(
+        ["--non-interactive", "--count", "1"],
+        env_path=tmp_path / ".env",
+        prefs_store=prefs_store,
+        history_store=history_store,
+        planner=planner,  # type: ignore[arg-type]
+        notifier=notifier,
+        input_fn=_forbidden_input,
+    )
+
+    assert exit_code == 0
+    assert len(notifier.shopping_lists) == 1
+    assert notifier.shopping_lists[0].items == [
+        ShoppingItem(name="oeufs", quantity=6.0, unit="piece", aisle="frais"),
+        ShoppingItem(name="lentilles corail", quantity=200.0, unit="g", aisle="epicerie_salee"),
+    ]
+
+
+def test_non_interactive_include_occasional_csv_normalizes_and_warns_on_unknown(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.setenv("GEMINI_API_KEY", "already-set")
+    prefs_store = JsonPreferencesStore(tmp_path / "preferences.json")
+    prefs_store.save(
+        UserPreferences(
+            occasional_items=[
+                RecurringItem(name="dentifrice", quantity=1, unit="piece", aisle="hygiene_maison"),
+                RecurringItem(name="éponges", quantity=2, unit="piece", aisle="hygiene_maison"),
+                RecurringItem(name="papier toilette", quantity=1, unit="piece", aisle="hygiene_maison"),
+            ],
+        )
+    )
+    history_store = JsonHistoryStore(tmp_path / "history.json")
+    planner = _ScriptedPlanner([[_make_recipe("Dahl de lentilles")]])
+    notifier = _RecordingNotifier()
+
+    exit_code = cli_run.main(
+        [
+            "--non-interactive",
+            "--count",
+            "1",
+            "--include-occasional",
+            "  Dentifrices , eponge , article_inconnu  ",
+        ],
+        env_path=tmp_path / ".env",
+        prefs_store=prefs_store,
+        history_store=history_store,
+        planner=planner,  # type: ignore[arg-type]
+        notifier=notifier,
+    )
+
+    assert exit_code == 0
+    stderr = capsys.readouterr().err
+    assert "article_inconnu" in stderr
+
+    assert len(notifier.shopping_lists) == 1
+    assert notifier.shopping_lists[0].items == [
+        ShoppingItem(name="lentilles corail", quantity=200.0, unit="g", aisle="epicerie_salee"),
+        ShoppingItem(name="dentifrice", quantity=1.0, unit="piece", aisle="hygiene_maison"),
+        ShoppingItem(name="éponges", quantity=2.0, unit="piece", aisle="hygiene_maison"),
+    ]
+
+
+def test_non_interactive_include_occasional_repeatable_passes_extra_items_to_aggregator(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("GEMINI_API_KEY", "already-set")
+    dentifrice = RecurringItem(name="dentifrice", quantity=1, unit="piece", aisle="hygiene_maison")
+    savon = RecurringItem(name="savon", quantity=2, unit="piece", aisle="hygiene_maison")
+    prefs_store = JsonPreferencesStore(tmp_path / "preferences.json")
+    prefs_store.save(
+        UserPreferences(
+            occasional_items=[dentifrice, savon],
+        )
+    )
+    history_store = JsonHistoryStore(tmp_path / "history.json")
+    planner = _ScriptedPlanner([[_make_recipe("Dahl de lentilles")]])
+    notifier = _RecordingNotifier()
+
+    captured_extra_items: list[list[RecurringItem] | None] = []
+    original_build = cli_run.DeterministicShoppingAggregator.build_shopping_list
+
+    def _spy_build(
+        self: cli_run.DeterministicShoppingAggregator,
+        batch: RecipeBatch,
+        preferences: UserPreferences,
+        *,
+        extra_items: list[RecurringItem] | None = None,
+    ) -> ShoppingList:
+        captured_extra_items.append(extra_items)
+        return original_build(self, batch, preferences, extra_items=extra_items)
+
+    monkeypatch.setattr(
+        cli_run.DeterministicShoppingAggregator,
+        "build_shopping_list",
+        _spy_build,
+    )
+
+    exit_code = cli_run.main(
+        [
+            "--non-interactive",
+            "--count",
+            "1",
+            "--include-occasional",
+            "dentifrice",
+            "--include-occasional",
+            "savon",
+        ],
+        env_path=tmp_path / ".env",
+        prefs_store=prefs_store,
+        history_store=history_store,
+        planner=planner,  # type: ignore[arg-type]
+        notifier=notifier,
+    )
+
+    assert exit_code == 0
+    assert captured_extra_items == [[dentifrice, savon]]
+    assert len(notifier.shopping_lists) == 1
+    assert notifier.shopping_lists[0].items == [
+        ShoppingItem(name="lentilles corail", quantity=200.0, unit="g", aisle="epicerie_salee"),
+        ShoppingItem(name="dentifrice", quantity=1.0, unit="piece", aisle="hygiene_maison"),
+        ShoppingItem(name="savon", quantity=2.0, unit="piece", aisle="hygiene_maison"),
+    ]

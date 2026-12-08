@@ -8,6 +8,7 @@ from meal_planner.contracts import (
     Aisle,
     Ingredient,
     RecipeBatch,
+    RecurringItem,
     ShoppingItem,
     ShoppingList,
     Unit,
@@ -150,8 +151,12 @@ class DeterministicShoppingAggregator:
       et volume (``ml``/``cl``/``l``).
     - Conservation de lignes distinctes si un même ingrédient apparaît avec des unités
       incompatibles (ex. ``piece`` et ``g``), sans aucune conversion approximative.
-    - Exclusion complète des ingrédients déclarés dans ``batch.constraints.leftovers``
-      (comparaison après normalisation identique à celle des ingrédients).
+    - Exclusion complète des ingrédients issus des recettes déclarés dans
+      ``batch.constraints.leftovers`` (comparaison après normalisation identique
+      à celle des ingrédients).
+    - Injection des articles permanents (``preferences.permanent_items``) et
+      occasionnels (``extra_items``) dans la même table de regroupement, sans
+      filtrage par ``leftovers``.
     - Tri final selon ``preferences.aisle_order`` (les rayons absents sont placés en fin),
       puis par ordre alphabétique sur le nom de l'ingrédient dans chaque rayon.
     """
@@ -160,6 +165,8 @@ class DeterministicShoppingAggregator:
         self,
         batch: RecipeBatch,
         preferences: UserPreferences,
+        *,
+        extra_items: list[RecurringItem] | None = None,
     ) -> ShoppingList:
         """Agrège, convertit, filtre les restes et trie les ingrédients d'un lot."""
         leftover_keys = {
@@ -168,7 +175,7 @@ class DeterministicShoppingAggregator:
             if normalize_ingredient_name(item)
         }
 
-        grouped: dict[tuple[str, str], list[Ingredient]] = defaultdict(list)
+        grouped: dict[tuple[str, str], list[Ingredient | RecurringItem]] = defaultdict(list)
         for recipe in batch.recipes:
             for ingredient in recipe.ingredients:
                 norm_key = normalize_ingredient_name(ingredient.name)
@@ -176,6 +183,12 @@ class DeterministicShoppingAggregator:
                     continue
                 dimension = _unit_dimension(ingredient.unit)
                 grouped[(norm_key, dimension)].append(ingredient)
+
+        # Les articles récurrents (permanents et occasionnels) ne sont pas filtrés par leftovers.
+        for recurring in (*preferences.permanent_items, *(extra_items or [])):
+            norm_key = normalize_ingredient_name(recurring.name)
+            dimension = _unit_dimension(recurring.unit)
+            grouped[(norm_key, dimension)].append(recurring)
 
         items: list[ShoppingItem] = []
         for (_norm_key, dimension), occurrences in grouped.items():

@@ -11,6 +11,7 @@ from meal_planner.contracts import (
     MealConstraints,
     Recipe,
     RecipeBatch,
+    RecurringItem,
     ShoppingAggregator,
     ShoppingItem,
     UserPreferences,
@@ -311,4 +312,164 @@ def test_excludes_leftovers_insensitive_to_ligatures_and_accents() -> None:
 
     assert result.items == [
         ShoppingItem(name="tofu", quantity=200.0, unit="g", aisle="frais"),
+    ]
+
+
+def test_includes_permanent_items_automatically() -> None:
+    batch = _make_batch(
+        [
+            _make_recipe(
+                "Dahl",
+                [Ingredient(name="lentilles corail", quantity=200, unit="g", aisle="epicerie_salee")],
+            )
+        ]
+    )
+    preferences = UserPreferences(
+        permanent_items=[
+            RecurringItem(name="fromage blanc", quantity=1, unit="kg", aisle="frais"),
+            RecurringItem(name="oeufs", quantity=6, unit="piece", aisle="frais"),
+        ]
+    )
+    aggregator = DeterministicShoppingAggregator()
+    result = aggregator.build_shopping_list(batch, preferences)
+
+    assert result.items == [
+        ShoppingItem(name="fromage blanc", quantity=1.0, unit="kg", aisle="frais"),
+        ShoppingItem(name="oeufs", quantity=6.0, unit="piece", aisle="frais"),
+        ShoppingItem(name="lentilles corail", quantity=200.0, unit="g", aisle="epicerie_salee"),
+    ]
+
+
+def test_includes_extra_items_and_merges_with_recipes_piece_and_mass() -> None:
+    batch = _make_batch(
+        [
+            _make_recipe(
+                "Quiche",
+                [
+                    Ingredient(name="œufs", quantity=4, unit="piece", aisle="frais"),
+                    Ingredient(name="fromage blanc", quantity=500, unit="g", aisle="frais"),
+                ],
+            )
+        ]
+    )
+    preferences = UserPreferences(
+        permanent_items=[
+            RecurringItem(name="oeufs", quantity=6, unit="piece", aisle="frais"),
+            RecurringItem(name="fromage blanc", quantity=0.5, unit="kg", aisle="frais"),
+        ]
+    )
+    extra_items = [
+        RecurringItem(name="dentifrice", quantity=1, unit="piece", aisle="hygiene_maison"),
+        RecurringItem(name="oeuf", quantity=2, unit="piece", aisle="frais"),
+    ]
+
+    aggregator = DeterministicShoppingAggregator()
+    result = aggregator.build_shopping_list(batch, preferences, extra_items=extra_items)
+
+    assert result.items == [
+        ShoppingItem(name="fromage blanc", quantity=1.0, unit="kg", aisle="frais"),
+        ShoppingItem(name="œufs", quantity=12.0, unit="piece", aisle="frais"),
+        ShoppingItem(name="dentifrice", quantity=1.0, unit="piece", aisle="hygiene_maison"),
+    ]
+
+
+def test_keeps_separate_lines_when_recurring_item_has_incompatible_dimension() -> None:
+    batch = _make_batch(
+        [
+            _make_recipe(
+                "Salade",
+                [Ingredient(name="tomates", quantity=400, unit="g", aisle="fruits_legumes")],
+            )
+        ]
+    )
+    preferences = UserPreferences(
+        permanent_items=[
+            RecurringItem(name="tomate", quantity=3, unit="piece", aisle="fruits_legumes"),
+        ]
+    )
+    aggregator = DeterministicShoppingAggregator()
+    result = aggregator.build_shopping_list(batch, preferences)
+
+    assert len(result.items) == 2
+    assert {(item.quantity, item.unit) for item in result.items} == {
+        (3.0, "piece"),
+        (400.0, "g"),
+    }
+
+
+def test_does_not_filter_permanent_or_extra_items_with_leftovers() -> None:
+    batch = _make_batch(
+        [
+            _make_recipe(
+                "Omelette",
+                [
+                    Ingredient(name="œufs", quantity=4, unit="piece", aisle="frais"),
+                    Ingredient(name="huile d'olive", quantity=2, unit="cas", aisle="epicerie_salee"),
+                    Ingredient(name="tofu", quantity=200, unit="g", aisle="frais"),
+                ],
+            )
+        ],
+        leftovers=["oeufs", "huile d'olive"],
+    )
+    preferences = UserPreferences(
+        permanent_items=[
+            RecurringItem(name="oeufs", quantity=6, unit="piece", aisle="frais"),
+        ]
+    )
+    extra_items = [
+        RecurringItem(name="huile d'olive", quantity=1, unit="l", aisle="epicerie_salee"),
+    ]
+
+    aggregator = DeterministicShoppingAggregator()
+    result = aggregator.build_shopping_list(batch, preferences, extra_items=extra_items)
+
+    # Les 4 œufs de la recette sont filtrés par leftovers, mais les 6 œufs permanents et
+    # l'huile d'olive occasionnelle restent intégralement conservés.
+    assert result.items == [
+        ShoppingItem(name="oeufs", quantity=6.0, unit="piece", aisle="frais"),
+        ShoppingItem(name="tofu", quantity=200.0, unit="g", aisle="frais"),
+        ShoppingItem(name="huile d'olive", quantity=1.0, unit="l", aisle="epicerie_salee"),
+    ]
+
+
+def test_sorts_hygiene_maison_before_autre_and_respects_custom_order() -> None:
+    batch = _make_batch(
+        [
+            _make_recipe(
+                "Plat simple",
+                [
+                    Ingredient(name="produit divers", quantity=1, unit="piece", aisle="autre"),
+                    Ingredient(name="eau pétillante", quantity=1, unit="l", aisle="boissons"),
+                ],
+            )
+        ]
+    )
+    extra_items = [
+        RecurringItem(name="savon", quantity=1, unit="piece", aisle="hygiene_maison"),
+        RecurringItem(name="dentifrice", quantity=1, unit="piece", aisle="hygiene_maison"),
+    ]
+
+    aggregator = DeterministicShoppingAggregator()
+    default_result = aggregator.build_shopping_list(
+        batch,
+        UserPreferences(),
+        extra_items=extra_items,
+    )
+    assert [(item.aisle, item.name) for item in default_result.items] == [
+        ("boissons", "eau pétillante"),
+        ("hygiene_maison", "dentifrice"),
+        ("hygiene_maison", "savon"),
+        ("autre", "produit divers"),
+    ]
+
+    custom_result = aggregator.build_shopping_list(
+        batch,
+        UserPreferences(aisle_order=["hygiene_maison", "boissons", "autre"]),
+        extra_items=extra_items,
+    )
+    assert [(item.aisle, item.name) for item in custom_result.items] == [
+        ("hygiene_maison", "dentifrice"),
+        ("hygiene_maison", "savon"),
+        ("boissons", "eau pétillante"),
+        ("autre", "produit divers"),
     ]

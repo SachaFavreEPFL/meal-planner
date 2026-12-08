@@ -21,13 +21,18 @@ DEFAULT_ENV_PATH = ROOT / ".env"
 if str(SRC_DIR) not in sys.path:
     sys.path.insert(0, str(SRC_DIR))
 
-from meal_planner.aggregator import DeterministicShoppingAggregator  # noqa: E402
+from meal_planner.aggregator import (  # noqa: E402
+    DeterministicShoppingAggregator,
+    normalize_ingredient_name,
+)
 from meal_planner.contracts import (  # noqa: E402
+    AISLE_DISPLAY_LABELS,
     BatchNotifier,
     MealConstraints,
     Recipe,
     RecipeBatch,
     RecipePlanner,
+    RecurringItem,
     UserPreferences,
 )
 from meal_planner.notifier import (  # noqa: E402
@@ -262,6 +267,63 @@ def _select_recipes_interactively(
     return final_batch, current_prefs
 
 
+def _select_occasional_items_interactively(
+    occasional_items: list[RecurringItem],
+    *,
+    input_fn: Callable[[str], str],
+) -> list[RecurringItem]:
+    """Propose chaque article occasionnel un par un en mode interactif ([o/N])."""
+    if not occasional_items:
+        return []
+
+    print("=== Meal Planner — Articles occasionnels ===")
+    selected: list[RecurringItem] = []
+    for item in occasional_items:
+        qty = _format_quantity(item.quantity)
+        aisle_label = AISLE_DISPLAY_LABELS.get(item.aisle, item.aisle)
+        prompt = f'Ajouter "{item.name}" ({qty} {item.unit}, {aisle_label}) ? [o/N] : '
+        while True:
+            choice = input_fn(prompt).strip().lower()
+            if choice in ("o", "oui", "y", "yes"):
+                selected.append(item)
+                break
+            if choice in ("", "n", "non"):
+                break
+            print(
+                "Saisie invalide. Répondez par o/oui (ajouter) ou Entrée/n/non (ignorer).",
+                file=sys.stderr,
+            )
+    return selected
+
+
+def _resolve_occasional_items_from_cli(
+    occasional_items: list[RecurringItem],
+    requested_names: list[str],
+) -> list[RecurringItem]:
+    """Résout les noms passés via `--include-occasional` par correspondance normalisée."""
+    by_normalized_name: dict[str, list[tuple[int, RecurringItem]]] = {}
+    for index, item in enumerate(occasional_items):
+        norm_key = normalize_ingredient_name(item.name)
+        by_normalized_name.setdefault(norm_key, []).append((index, item))
+
+    selected: list[RecurringItem] = []
+    selected_indices: set[int] = set()
+    for requested in requested_names:
+        norm_requested = normalize_ingredient_name(requested)
+        matches = by_normalized_name.get(norm_requested)
+        if not matches:
+            print(
+                f'Avertissement : article occasionnel inconnu "{requested}" (ignoré).',
+                file=sys.stderr,
+            )
+            continue
+        for index, item in matches:
+            if index not in selected_indices:
+                selected_indices.add(index)
+                selected.append(item)
+    return selected
+
+
 def build_parser() -> argparse.ArgumentParser:
     """Construit le parseur d'arguments CLI conforme à `SPEC.md`."""
     parser = argparse.ArgumentParser(
@@ -280,6 +342,12 @@ def build_parser() -> argparse.ArgumentParser:
         type=str,
         default=None,
         help="Restes / ingrédients à écouler (séparés par des virgules).",
+    )
+    parser.add_argument(
+        "--include-occasional",
+        action="append",
+        default=[],
+        help="Articles occasionnels à inclure (séparés par des virgules ou répétable).",
     )
     parser.add_argument(
         "--ban",
@@ -472,7 +540,27 @@ def main(
         )
         return 1
 
-    shopping_list = DeterministicShoppingAggregator().build_shopping_list(batch, prefs)
+    if args.include_occasional:
+        requested_occasional = [
+            item for raw in args.include_occasional for item in _parse_csv_items(raw)
+        ]
+        selected_occasional_items = _resolve_occasional_items_from_cli(
+            prefs.occasional_items,
+            requested_occasional,
+        )
+    elif interactive:
+        selected_occasional_items = _select_occasional_items_interactively(
+            prefs.occasional_items,
+            input_fn=input_fn,
+        )
+    else:
+        selected_occasional_items = []
+
+    shopping_list = DeterministicShoppingAggregator().build_shopping_list(
+        batch,
+        prefs,
+        extra_items=selected_occasional_items,
+    )
 
     try:
         resolved_notifier.send_recipes(batch)

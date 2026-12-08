@@ -1,5 +1,6 @@
 """Tests unitaires pour `meal_planner.storage`."""
 
+import json
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -10,6 +11,7 @@ from meal_planner.contracts import (
     MealConstraints,
     Recipe,
     RecipeBatch,
+    RecurringItem,
     UserPreferences,
 )
 from meal_planner.storage import (
@@ -188,3 +190,50 @@ def test_preferences_loads_optional_profile_markdown_and_excludes_from_json(
     assert loaded.gluten_free is True
     assert loaded.region == "Suisse romande"
     assert loaded.profile_markdown == "- Matériel : four, mixeur\n  - Cuisine méditerranéenne"
+
+
+def test_preferences_save_and_load_preserves_recurring_items(tmp_path: Path) -> None:
+    target = tmp_path / "preferences.json"
+    store = JsonPreferencesStore(target)
+    prefs = UserPreferences(
+        permanent_items=[
+            RecurringItem(name="fromage blanc", quantity=1, unit="kg", aisle="frais"),
+            RecurringItem(name="oeufs", quantity=6, unit="piece", aisle="frais"),
+        ],
+        occasional_items=[
+            RecurringItem(name="dentifrice", quantity=1, unit="piece", aisle="hygiene_maison"),
+            RecurringItem(name="huile d'olive", quantity=75, unit="cl", aisle="epicerie_salee"),
+        ],
+    )
+
+    store.save(prefs)
+    loaded = store.load()
+
+    assert loaded == prefs
+    assert list(tmp_path.iterdir()) == [target]
+
+
+def test_preferences_load_legacy_json_without_recurring_items(tmp_path: Path) -> None:
+    target = tmp_path / "preferences.json"
+    legacy_payload = {
+        "default_servings": 4,
+        "default_max_prep_minutes": 35,
+        "region": "France métropolitaine",
+        "vegetarian": True,
+        "gluten_free": False,
+        "dietary_notes": ["bio"],
+        "banned_ingredients": ["coriandre"],
+        "banned_dishes": [],
+        "favorite_dishes": ["dahl"],
+        "aisle_order": ["fruits_legumes", "frais", "autre"],
+    }
+    target.write_text(json.dumps(legacy_payload, indent=2), encoding="utf-8")
+
+    store = JsonPreferencesStore(target)
+    loaded = store.load()
+
+    assert loaded.default_servings == 4
+    assert loaded.vegetarian is True
+    assert loaded.banned_ingredients == ["coriandre"]
+    assert loaded.permanent_items == []
+    assert loaded.occasional_items == []
